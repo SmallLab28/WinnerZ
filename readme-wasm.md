@@ -29,7 +29,7 @@ import winnerz from './winnerz_wrapper.js';
 
 // Named exports are also available
 import { open, Document, Page, load_winnerz_module, extract_page,
-         measure_text_width, optimize_pdf, open_editor, PdfiumEditorDoc }
+         measure_text_width, open_editor, PdfiumEditorDoc }
   from './winnerz_wrapper.js';
 
 ```
@@ -571,10 +571,9 @@ const dict = await winnerz.extract_page(pdfBytes, 0, 'dict');
 
 ```javascript
 const width = await winnerz.measure_text_width('Hello', '/fonts/Roboto.ttf', 12);
-const optimizedBytes = await winnerz.optimize_pdf(pdfBytes, 144, 80);
 ```
 
-Python provides `winnerz.measure_text_width(...)`, but does not currently provide the WASM-only `extract_page(...)`, `optimize_pdf(...)`, or `open_editor(...)` helpers. Python's `winnerz.preload_fonts(...)` is retained for compatibility and is currently a no-op; fonts are cached automatically.
+Python provides `winnerz.measure_text_width(...)`, but does not currently provide the WASM-only `extract_page(...)` or `open_editor(...)` helpers. Python's `winnerz.preload_fonts(...)` is retained for compatibility and is currently a no-op; fonts are cached automatically.
 
 ### PDFium editor
 
@@ -584,12 +583,11 @@ Editing is separate from the read-only `Document` wrapper. It works on PDF bytes
 const editor = await winnerz.open_editor(pdfBytes);
 editor.clean_contents(0);
 editor.insert_image_rgba(0, width, height, rgbaBytes, [x0, y0, x1, y1]);
-editor.optimize(144, 80);
 const editedBytes = editor.save(false);
 editor.close();
 ```
 
-The editor also supports `import_pages(sourceEditor, pageRange)`, `PdfiumEditorDoc.create_empty()`, and `close()`. Python exposes related editing operations through `Page.clean_contents()`, `Page.insert_image()`, `Page.show_pdf_page()`, `Document.save(path)`, and `Document.tobytes()`; there is no WASM `show_pdf_page()` equivalent at present.
+The editor also supports `import_pages(sourceEditor, pageRange)`, `PdfiumEditorDoc.create_empty()`, and `close()`. Python exposes related editing operations through `Page.clean_contents()`, `Page.insert_image()`, `Document.save(path)`, and `Document.tobytes()`.
 
 ---
 
@@ -692,7 +690,6 @@ The editor also supports `import_pages(sourceEditor, pageRange)`, `PdfiumEditorD
 | `doc.tobytes()` / `doc.save(path)` | `doc.tobytes()` | Python serializes the current PDFium editor state; JavaScript `Document.tobytes()` returns the bytes used to open it. Batch insert methods and `*_bytes` redaction methods return separate output bytes without updating editor state; Python path-based redaction writes to its output path. Use `PdfiumEditorDoc` below to save edited JavaScript documents. |
 | `page.clean_contents()` | `editor.clean_contents(pageIndex)` | In JavaScript this belongs to `PdfiumEditorDoc`, not `Page`. |
 | `page.insert_image(rect, stream)` | `editor.insert_image_rgba(...)` | JavaScript editor takes decoded RGBA pixels. |
-| `page.show_pdf_page(...)` | — | No high-level WASM equivalent is exposed. |
 
 The high-level JavaScript wrapper exposes `doc.get_type3_charprocs(fontObjId)`; the high-level Python package does not currently forward the corresponding lower-level core method. Neither high-level wrapper exposes `page.get_images_json()`.
 
@@ -702,7 +699,6 @@ The high-level JavaScript wrapper exposes `doc.get_type3_charprocs(fontObjId)`; 
 | --- | --- | --- |
 | `winnerz.measure_text_width(text, font_path, font_size, is_bold=False, is_italic=False)` | `await winnerz.measure_text_width(text, fontPath, fontSize, isBold=false, isItalic=false)` | Both. |
 | — | `await winnerz.extract_page(pdfBytes, pageIndex=0, mode='text', sort=false)` | JavaScript only. |
-| — | `await winnerz.optimize_pdf(pdfBytes, max_dpi=150, jpeg_quality=75)` | JavaScript only. |
 | — | `await winnerz.open_editor(pdfBytes)` | JavaScript only; returns a `PdfiumEditorDoc`. |
 | — | `await load_winnerz_module(wasmPath)` / `await winnerz.load_module(wasmPath)` | JavaScript only; initializes or retrieves the WASM module. |
 | `winnerz.preload_fonts(fonts_dir)` | — | Python compatibility no-op; fonts are cached automatically. |
@@ -716,7 +712,6 @@ The following Python convenience methods do not exist on the high-level WASM `Pa
 | Python Method | Reason |
 | --- | --- |
 | `page.insert_image()` | Use `editor.insert_image_rgba(...)` after decoding the image to RGBA pixels. |
-| `page.show_pdf_page()` | No equivalent is exposed by the current WASM editor wrapper. |
 | `page.clean_contents()` | Use `editor.clean_contents(pageIndex)`. |
 | `doc.save(path)` | Use `editor.save()` to receive bytes, then let the browser application choose how to download/store them. |
 

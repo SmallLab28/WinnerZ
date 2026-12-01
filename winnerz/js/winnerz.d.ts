@@ -607,7 +607,6 @@ export interface WasmPdfiumEditorDoc {
   save(incremental?: boolean): Uint8Array;
   clean_contents(pageIndex: number): void;
   insert_image_rgba(pageIndex: number, width: number, height: number, rgbaBytes: Uint8Array, rect: [number, number, number, number]): void;
-  optimize(maxDpi: number, jpegQuality: number): void;
   close(): void;
   delete(): void;
 }
@@ -770,13 +769,6 @@ export declare class PdfiumEditorDoc {
     rgbaBytes: Uint8Array,
     rect: [number, number, number, number]
   ): void;
-
-  /**
-   * Tối ưu hoá / nén ảnh trong toàn bộ tài liệu.
-   * @param maxDpi      DPI tối đa muốn giữ lại (mặc định: 144)
-   * @param jpegQuality Chất lượng JPEG 1–100 (mặc định: 80)
-   */
-  optimize(maxDpi?: number, jpegQuality?: number): void;
 
   /** Đóng và giải phóng bộ nhớ WASM. */
   close(): void;

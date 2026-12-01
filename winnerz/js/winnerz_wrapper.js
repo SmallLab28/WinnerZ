@@ -936,32 +936,13 @@ export async function measure_text_width(text, fontPath, fontSize, isBold = fals
 // ─── class PdfiumEditorDoc ────────────────────────────────────────────────────
 
 /**
- * Gọi hàm optimize PDF độc lập (không cần PdfiumEditorDoc).
- * Nén PDF bằng cách sử dụng WinExtract parser.
- * @param {Uint8Array|ArrayBuffer} pdfData
- * @param {number} max_dpi
- * @param {number} jpeg_quality
- * @param {string} [wasmPath='']
- * @returns {Promise<Uint8Array>} mảng byte của PDF đã nén
- */
-export async function optimize_pdf(pdfData, max_dpi = 150, jpeg_quality = 75, wasmPath = '') {
-  const W = await load_winnerz_module(wasmPath);
-  if (!W.optimizePdf) {
-    throw new Error('Hàm optimizePdf không khả dụng trong bản WASM này.');
-  }
-  const bytes = pdfData instanceof Uint8Array ? pdfData : new Uint8Array(pdfData);
-  return W.optimizePdf(bytes, max_dpi, jpeg_quality);
-}
-
-/**
- * Lớp chỉnh sửa PDF dùng PDFium. Hỗ trợ ghép trang, thêm ảnh, nén ảnh.
+ * Lớp chỉnh sửa PDF dùng PDFium. Hỗ trợ ghép trang, làm sạch nội dung và thêm ảnh.
  * Yêu cầu build WASM với flag WINNERZ_USE_PDFIUM_PREVIEW=1.
  *
  * Usage:
  *   const editor = await PdfiumEditorDoc.create(pdfBytes);
  *   editor.clean_contents(0);
  *   editor.insert_image_rgba(0, w, h, rgbaBytes, [x0, y0, x1, y1]);
- *   editor.optimize(144, 80);
  *   const newPdf = editor.save();
  *   editor.close();
  */
@@ -978,18 +959,12 @@ export class PdfiumEditorDoc {
    */
   static async create(pdfData, wasmPath = '') {
     const W = await load_winnerz_module(wasmPath);
+    if (!W.PdfiumEditorDoc) {
+      throw new Error('PdfiumEditorDoc không khả dụng trong bản WASM này.');
+    }
     const bytes = pdfData instanceof Uint8Array ? pdfData : new Uint8Array(pdfData);
     const editor = new PdfiumEditorDoc();
-    
-    editor._W = W;
-    if (!W.PdfiumEditorDoc) {
-      // Tương thích ngược: Fallback sang dùng optimizePdf mới nếu không có PDFium
-      editor._is_fallback = true;
-      editor._pdfData = bytes;
-    } else {
-      editor._is_fallback = false;
-      editor._raw = new W.PdfiumEditorDoc(bytes);
-    }
+    editor._raw = new W.PdfiumEditorDoc(bytes);
     return editor;
   }
 
@@ -1032,9 +1007,6 @@ export class PdfiumEditorDoc {
    */
   save(incremental = false) {
     this._assert_open();
-    if (this._is_fallback) {
-      return this._pdfData; // Trả về mảng byte đã nén
-    }
     return this._raw.save(incremental);
   }
 
@@ -1061,52 +1033,10 @@ export class PdfiumEditorDoc {
     this._raw.insert_image_rgba(pageIndex, width, height, bytes, rect);
   }
 
-  /**
-   * Tối ưu hoá / nén ảnh trong toàn bộ tài liệu.
-   * Ảnh có DPI vượt quá max_dpi sẽ được downscale và nén lại bằng JPEG.
-   * @param {number} [maxDpi=144]      DPI tối đa muốn giữ lại
-   * @param {number} [jpegQuality=80] Chất lượng JPEG (1–100)
-   */
-  optimize(maxDpi = 144, jpegQuality = 80) {
-    this._assert_open();
-    if (this._is_fallback) {
-      if (!this._W.optimizePdf) throw new Error('Hàm optimizePdf không khả dụng.');
-      this._pdfData = this._W.optimizePdf(this._pdfData, maxDpi, jpegQuality);
-    } else {
-      if (this._W.optimizePdf) {
-        // TRIPLE PASS ARCHITECTURE
-        // Pass 1: PDFium save(false) - Dọn rác cấu trúc
-        const cleanBytes = this.save(false);
-        
-        // Pass 2: WinExtract optimizePdf - Cắt Font & Nén ảnh (Ghi nối Incremental)
-        const incBytes = this._W.optimizePdf(cleanBytes, maxDpi, jpegQuality);
-        
-        // Nạp lại vào PDFium
-        this._raw.close();
-        this._raw.delete();
-        this._raw = new this._W.PdfiumEditorDoc(incBytes);
-        
-        // Pass 3: PDFium save(false) - Ép phẳng file (Flatten XRef)
-        const finalBytes = this.save(false);
-        
-        // Nạp lại bản chính thức siêu nhẹ
-        this._raw.close();
-        this._raw.delete();
-        this._raw = new this._W.PdfiumEditorDoc(finalBytes);
-        this._pdfData = finalBytes;
-      } else {
-        this._raw.optimize(maxDpi, jpegQuality);
-      }
-    }
-  }
-
   /** Đóng và giải phóng bộ nhớ WASM. */
   close() {
     if (!this._closed) {
-      if (this._is_fallback) {
-        this._pdfData = null;
-        this._W = null;
-      } else if (this._raw) {
+      if (this._raw) {
         this._raw.close();
         this._raw.delete();
         this._raw = null;

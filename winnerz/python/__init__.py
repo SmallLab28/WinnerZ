@@ -54,14 +54,6 @@ _DOC_CACHE_LOCK = threading.Lock()
 _DOC_CACHES = {}  # {path: (size, mtime_ns, doc, last_access_time)}
 _MAX_CACHE_ENTRIES = 10
 
-_PREVIEW_DOC_CACHE_LOCK = threading.Lock()
-_PREVIEW_DOC_CACHE_PATH = None
-_PREVIEW_DOC_CACHE_SIZE = 0
-_PREVIEW_DOC_CACHE_MTIME_NS = 0
-_PREVIEW_DOC_CACHE_DOC = None
-
-_PREVIEW_BACKEND = os.environ.get("WINNERZ_PREVIEW_BACKEND", "auto").strip().lower()
-
 
 def _read_file_signature(path):
     try:
@@ -722,142 +714,6 @@ def _page_layout_from_dict(page_dict, page_index, tagged_structure=None, text_tr
         }],
     }
 
-def _render_data_is_placeholder(data):
-    return False
-
-
-def _compute_crop_box_pixels(clip_tuple, page_w, page_h, scale):
-    full_w = max(1, int(round(page_w * scale)))
-    full_h = max(1, int(round(page_h * scale)))
-
-    if clip_tuple is None:
-        return (0, 0, full_w, full_h)
-
-    x0, y0, x1, y1 = [float(v) for v in clip_tuple]
-
-    x0 = max(0.0, min(x0, page_w))
-    x1 = max(0.0, min(x1, page_w))
-    y0 = max(0.0, min(y0, page_h))
-    y1 = max(0.0, min(y1, page_h))
-
-    rx0 = min(x0, x1)
-    rx1 = max(x0, x1)
-    ry0 = min(y0, y1)
-    ry1 = max(y0, y1)
-
-    left = max(0, int(math.floor(rx0 * scale)))
-    top = max(0, int(math.floor(ry0 * scale)))
-    right = min(full_w, int(math.ceil(rx1 * scale)))
-    bottom = min(full_h, int(math.ceil(ry1 * scale)))
-
-    if right <= left:
-        right = min(full_w, left + 1)
-    if bottom <= top:
-        bottom = min(full_h, top + 1)
-
-    return (left, top, right, bottom)
-
-
-def _open_preview_pdfium_doc(pdf_path):
-    raise RuntimeError("pdfium backend unavailable (handled by C++ core)")
-
-
-def _render_page_with_pdfium(pdf_path, page_index, scale, clip_tuple):
-    raise RuntimeError("pdfium backend unavailable (handled by C++ core)")
-
-
-def _render_page_with_playwright(pdf_path, page_index, scale, clip_tuple, page_rect):
-    try:
-        from PIL import Image
-    except Exception as exc:
-        raise RuntimeError("Pillow is required for Playwright preview backend") from exc
-
-    try:
-        playwright_sync = importlib.import_module("playwright.sync_api")
-        sync_playwright = getattr(playwright_sync, "sync_playwright")
-    except Exception as exc:
-        raise RuntimeError("Playwright preview backend unavailable") from exc
-
-    page_w = max(1.0, float(page_rect.width))
-    page_h = max(1.0, float(page_rect.height))
-    full_w = max(1, int(round(page_w * float(scale))))
-    full_h = max(1, int(round(page_h * float(scale))))
-
-    pdf_uri = Path(pdf_path).resolve().as_uri() + "#page={}".format(int(page_index) + 1)
-    html = """<!DOCTYPE html>
-<html>
-<head>
-<meta charset=\"UTF-8\" />
-<style>
-html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #ffffff; }}
-embed {{ width: 100%; height: 100%; border: 0; display: block; }}
-</style>
-</head>
-<body>
-<embed src=\"{}\" type=\"application/pdf\" />
-</body>
-</html>
-""".format(
-        pdf_uri
-    )
-
-    png_bytes = None
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
-        context = browser.new_context(
-            viewport={"width": full_w, "height": full_h}, device_scale_factor=1.0
-        )
-        page = context.new_page()
-        page.set_content(html, wait_until="networkidle")
-        png_bytes = page.screenshot(full_page=False, type="png")
-        context.close()
-        browser.close()
-
-    image = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-    left, top, right, bottom = _compute_crop_box_pixels(
-        clip_tuple, page_w, page_h, float(scale)
-    )
-    image = image.crop((left, top, right, bottom))
-    width, height = image.size
-    rgba = image.tobytes("raw", "RGBA")
-    return {
-        "width": int(width),
-        "height": int(height),
-        "channels": 4,
-        "stride": int(width) * 4,
-        "samples": rgba,
-    }
-
-
-def _render_page_preview_data(pdf_path, page_index, scale, clip_tuple, page_rect):
-    backend = _PREVIEW_BACKEND
-    errors = []
-
-    if backend in ("auto", "pdfium"):
-        try:
-            return _render_page_with_pdfium(pdf_path, page_index, scale, clip_tuple)
-        except Exception as exc:
-            errors.append("pdfium: {}".format(exc))
-            if backend == "pdfium":
-                raise
-
-    if backend in ("auto", "playwright"):
-        try:
-            return _render_page_with_playwright(
-                pdf_path, page_index, scale, clip_tuple, page_rect
-            )
-        except Exception as exc:
-            errors.append("playwright: {}".format(exc))
-            if backend == "playwright":
-                raise
-
-    raise RuntimeError(
-        "No preview backend available ({})".format(
-            "; ".join(errors) if errors else backend
-        )
-    )
-
-
 class Rect:
     def __init__(self, x0, y0, x1, y1):
         self.x0 = float(x0)
@@ -1069,21 +925,9 @@ class Page:
                     float(clip[3]),
                 )
 
-        data = None
-        try:
-            core_data = self.doc._core_doc.render_page(
-                self.index, float(scale), clip_tuple
-            )
-            if not _render_data_is_placeholder(core_data):
-                data = core_data
-        except Exception as e:
-            logger.debug("C++ PDFium render_page_to_bytes failed: %s", e)
-            data = None
-
-        if data is None:
-            data = _render_page_preview_data(
-                self.doc.path, self.index, float(scale), clip_tuple, self.rect
-            )
+        data = self.doc._core_doc.render_page(
+            self.index, float(scale), clip_tuple
+        )
 
         return Pixmap(
             data["width"],
@@ -1132,22 +976,6 @@ class Page:
             x0, y0, x1, y1 = rect[0], rect[1], rect[2], rect[3]
 
         pdfium_doc.insert_image_rgba(self.index, width, height, rgba, [x0, y0, x1, y1])
-
-    def show_pdf_page(
-        self, rect, doc_src, page_idx, overlay=True, keep_proportion=True
-    ):
-        pdfium_doc = self.doc._get_pdfium_edit_doc()
-        src_pdfium_doc = doc_src._get_pdfium_edit_doc()
-
-        if hasattr(rect, "as_tuple"):
-            x0, y0, x1, y1 = rect.as_tuple()
-        else:
-            x0, y0, x1, y1 = rect[0], rect[1], rect[2], rect[3]
-
-        pdfium_doc.show_pdf_page(
-            self.index, src_pdfium_doc, page_idx, [x0, y0, x1, y1], keep_proportion
-        )
-
 
 class Document:
     """Represents a PDF document."""

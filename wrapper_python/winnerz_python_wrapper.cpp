@@ -2086,7 +2086,10 @@ static py::dict RenderPageToBytes(
     return out;
 }
 
-static py::list ExtractDrawingsToPyList(const std::string& pdf_path, int page_index) {
+static py::list ExtractDrawingsToPyList(
+    const std::string& pdf_path,
+    const std::vector<uint8_t>& mem_data,
+    int page_index) {
 #if defined(WINNERZ_USE_PDFIUM_PREVIEW) && WINNERZ_USE_PDFIUM_PREVIEW
     static std::once_flag pdfium_init_once;
     static bool pdfium_ready = false;
@@ -2098,7 +2101,12 @@ static py::list ExtractDrawingsToPyList(const std::string& pdf_path, int page_in
         return py::list();
     }
 
-    FPDF_DOCUMENT document = FPDF_LoadDocument(pdf_path.c_str(), nullptr);
+    FPDF_DOCUMENT document = nullptr;
+    if (!mem_data.empty()) {
+        document = FPDF_LoadMemDocument64(mem_data.data(), mem_data.size(), nullptr);
+    } else if (!pdf_path.empty()) {
+        document = FPDF_LoadDocument(pdf_path.c_str(), nullptr);
+    }
     if (!document) {
         return py::list();
     }
@@ -2182,6 +2190,7 @@ static py::list ExtractDrawingsToPyList(const std::string& pdf_path, int page_in
     return out;
 #else
     (void)pdf_path;
+    (void)mem_data;
     (void)page_index;
     return py::list();
 #endif
@@ -2355,9 +2364,6 @@ public:
         FPDF_ClosePage(page);
     }
 
-    void show_pdf_page(int dest_page_idx, PyPdfiumEditorDoc& src_doc, int src_page_idx, const std::array<float, 4>& rect, bool keep_proportion) {
-        // Overlay unsupported in FPDF
-    }
 };
 #endif
 
@@ -2655,7 +2661,7 @@ PYBIND11_MODULE(winnerz_core, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("get_drawings",
              [](PyWinDocument& self, int page_index) {
-                 auto res = ExtractDrawingsToPyList(self.path, page_index);
+                 auto res = ExtractDrawingsToPyList(self.path, self.mem_data, page_index);
                  return res;
              },
              py::arg("page_index") = 0)
@@ -3158,8 +3164,7 @@ PYBIND11_MODULE(winnerz_core, m) {
         .def("save", &PyPdfiumEditorDoc::save)
         .def("save_to_file", &PyPdfiumEditorDoc::save_to_file)
         .def("clean_contents", &PyPdfiumEditorDoc::clean_contents)
-        .def("insert_image_rgba", &PyPdfiumEditorDoc::insert_image_rgba)
-        .def("show_pdf_page", &PyPdfiumEditorDoc::show_pdf_page);
+        .def("insert_image_rgba", &PyPdfiumEditorDoc::insert_image_rgba);
 #endif
 }
 

@@ -1332,9 +1332,6 @@ public:
         FPDF_ClosePage(page);
     }
 
-    void show_pdf_page(int dest_page_idx, PyPdfiumEditorDoc& src_doc, int src_page_idx, const std::array<float, 4>& rect, bool keep_proportion) {
-        // Overlay unsupported in FPDF
-    }
 };
 #endif
 
@@ -1857,8 +1854,7 @@ PYBIND11_MODULE(winnerz_core, m) {
         .def("save", &PyPdfiumEditorDoc::save, py::arg("incremental") = false)
         .def("save_to_file", &PyPdfiumEditorDoc::save_to_file, py::arg("path"), py::arg("incremental") = false)
         .def("clean_contents", &PyPdfiumEditorDoc::clean_contents)
-        .def("insert_image_rgba", &PyPdfiumEditorDoc::insert_image_rgba)
-        .def("show_pdf_page", &PyPdfiumEditorDoc::show_pdf_page);
+        .def("insert_image_rgba", &PyPdfiumEditorDoc::insert_image_rgba);
 #endif
 }
 

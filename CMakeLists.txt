@@ -126,51 +126,77 @@ set(PDFIUM_VERSION "7891")
 
 if(WIN32)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64" OR CMAKE_GENERATOR_PLATFORM MATCHES "ARM64")
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-win-arm64.tgz")
+        set(PDFIUM_PLATFORM "win-arm64")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-win-x86.tgz")
+        set(PDFIUM_PLATFORM "win-x86")
     else()
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-win-x64.tgz")
+        set(PDFIUM_PLATFORM "win-x64")
     endif()
     set(PDFIUM_LINK_LIB "pdfium.dll.lib")
     set(PDFIUM_SHARED_LIB "bin/pdfium.dll")
 elseif(APPLE)
     if(CMAKE_OSX_ARCHITECTURES MATCHES "arm64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-mac-arm64.tgz")
+        set(PDFIUM_PLATFORM "osx-arm64")
     else()
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-mac-x64.tgz")
+        set(PDFIUM_PLATFORM "osx-x64")
     endif()
     set(PDFIUM_LINK_LIB "libpdfium.dylib")
     set(PDFIUM_SHARED_LIB "lib/libpdfium.dylib")
 else()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-linux-arm64.tgz")
+        set(PDFIUM_PLATFORM "linux-arm64")
     else()
-        set(PDFIUM_URL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/${PDFIUM_VERSION}/pdfium-linux-x64.tgz")
+        set(PDFIUM_PLATFORM "linux-x64")
     endif()
     set(PDFIUM_LINK_LIB "libpdfium.so")
     set(PDFIUM_SHARED_LIB "lib/libpdfium.so")
 endif()
 
-include(FetchContent)
-FetchContent_Declare(
-    pdfium
-    URL ${PDFIUM_URL}
-)
-FetchContent_MakeAvailable(pdfium)
-
-if(APPLE)
-    execute_process(COMMAND chmod u+w "${pdfium_SOURCE_DIR}/${PDFIUM_SHARED_LIB}")
-    execute_process(COMMAND install_name_tool -id "@rpath/libpdfium.dylib" "${pdfium_SOURCE_DIR}/${PDFIUM_SHARED_LIB}")
-endif()
-
-set(WINNERZ_PDFIUM_INCLUDE_DIR "${pdfium_SOURCE_DIR}/include")
+set(WINNERZ_PDFIUM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/${PDFIUM_PLATFORM}")
+set(WINNERZ_PDFIUM_INCLUDE_DIR "${WINNERZ_PDFIUM_ROOT}/include")
 if(WIN32)
-    set(WINNERZ_PDFIUM_LIB "${pdfium_SOURCE_DIR}/lib/${PDFIUM_LINK_LIB}")
+    set(WINNERZ_PDFIUM_LIB "${WINNERZ_PDFIUM_ROOT}/lib/${PDFIUM_LINK_LIB}")
 else()
-    set(WINNERZ_PDFIUM_LIB "${pdfium_SOURCE_DIR}/${PDFIUM_SHARED_LIB}")
+    set(WINNERZ_PDFIUM_LIB "${WINNERZ_PDFIUM_ROOT}/${PDFIUM_SHARED_LIB}")
 endif()
-set(WINNERZ_PDFIUM_SHARED_FILE "${pdfium_SOURCE_DIR}/${PDFIUM_SHARED_LIB}")
+set(WINNERZ_PDFIUM_SHARED_FILE "${WINNERZ_PDFIUM_ROOT}/${PDFIUM_SHARED_LIB}")
+
+if(NOT EXISTS "${WINNERZ_PDFIUM_INCLUDE_DIR}/fpdfview.h")
+    message(FATAL_ERROR "Local PDFium headers are missing: ${WINNERZ_PDFIUM_INCLUDE_DIR}")
+endif()
+if(NOT EXISTS "${WINNERZ_PDFIUM_LIB}")
+    message(FATAL_ERROR "Local PDFium link library is missing for ${PDFIUM_PLATFORM}: ${WINNERZ_PDFIUM_LIB}")
+endif()
+if(NOT EXISTS "${WINNERZ_PDFIUM_SHARED_FILE}")
+    message(FATAL_ERROR "Local PDFium runtime library is missing for ${PDFIUM_PLATFORM}: ${WINNERZ_PDFIUM_SHARED_FILE}")
+endif()
+if(EXISTS "${WINNERZ_PDFIUM_ROOT}/VERSION")
+    file(READ "${WINNERZ_PDFIUM_ROOT}/VERSION" WINNERZ_PDFIUM_PACKAGE_VERSION)
+    string(FIND "${WINNERZ_PDFIUM_PACKAGE_VERSION}" "BUILD=${PDFIUM_VERSION}" WINNERZ_PDFIUM_VERSION_MATCH)
+    if(WINNERZ_PDFIUM_VERSION_MATCH EQUAL -1)
+        message(FATAL_ERROR
+            "PDFium version mismatch in ${WINNERZ_PDFIUM_ROOT}/VERSION; expected build ${PDFIUM_VERSION}")
+    endif()
+endif()
+
+# Never modify the vendored macOS binary in the source tree. Link and package a
+# build-tree copy with a predictable install name instead.
+if(APPLE)
+    set(WINNERZ_PDFIUM_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/pdfium/${PDFIUM_PLATFORM}")
+    file(MAKE_DIRECTORY "${WINNERZ_PDFIUM_BUILD_DIR}/lib")
+    set(WINNERZ_PDFIUM_SHARED_FILE "${WINNERZ_PDFIUM_BUILD_DIR}/lib/libpdfium.dylib")
+    configure_file(
+        "${WINNERZ_PDFIUM_ROOT}/${PDFIUM_SHARED_LIB}"
+        "${WINNERZ_PDFIUM_SHARED_FILE}"
+        COPYONLY
+    )
+    set(WINNERZ_PDFIUM_LIB "${WINNERZ_PDFIUM_SHARED_FILE}")
+    execute_process(COMMAND install_name_tool -id "@rpath/libpdfium.dylib" "${WINNERZ_PDFIUM_SHARED_FILE}"
+        RESULT_VARIABLE WINNERZ_PDFIUM_INSTALL_NAME_RESULT)
+    if(NOT WINNERZ_PDFIUM_INSTALL_NAME_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to set install name on local PDFium copy: ${WINNERZ_PDFIUM_SHARED_FILE}")
+    endif()
+endif()
 
 target_sources(WinnerZ PRIVATE src/drawing.cpp insert_text/insert.cpp)
 target_include_directories(WinnerZ PUBLIC "${WINNERZ_PDFIUM_INCLUDE_DIR}")
@@ -190,6 +216,7 @@ endif()
 
 
 if(WINNERZ_BUILD_PYTHON_WRAPPER)
+    set(PYBIND11_FINDPYTHON ON)
     find_package(pybind11 CONFIG QUIET)
     if(NOT pybind11_FOUND)
         include(FetchContent)
@@ -256,8 +283,8 @@ if(WINNERZ_BUILD_PYTHON_WRAPPER)
         set_target_properties(winnerz_core PROPERTIES
             PREFIX ""
             OUTPUT_NAME "winnerz_core"
-            BUILD_RPATH "\$ORIGIN;\$ORIGIN/../third-party/pdfium/lib"
-            INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../third-party/pdfium/lib"
+            BUILD_RPATH "\$ORIGIN"
+            INSTALL_RPATH "\$ORIGIN"
             BUILD_RPATH_USE_ORIGIN ON
         )
 
@@ -377,4 +404,5 @@ if(EMSCRIPTEN)
         VERBATIM
     )
 endif()
+
 
