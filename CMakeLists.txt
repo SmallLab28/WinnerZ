@@ -30,15 +30,12 @@ else()
     option(WINNERZ_BUILD_PYTHON_WRAPPER "Build Python module (Pybind11)" ON)
 endif()
 
-find_package(nlohmann_json CONFIG QUIET)
-if(NOT nlohmann_json_FOUND)
-    include(FetchContent)
-    FetchContent_Declare(
-        nlohmann_json
-        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
-    )
-    FetchContent_MakeAvailable(nlohmann_json)
-endif()
+# Use the pinned single-header copy shipped with the source tree so wheel
+# builds do not need network access to fetch nlohmann/json.
+add_library(winnerz_nlohmann_json INTERFACE)
+target_include_directories(winnerz_nlohmann_json INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third-party"
+)
 
 set(WINNERZ_FREETYPE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party/freetype-2.14.3")
 if(EXISTS "${WINNERZ_FREETYPE_DIR}/CMakeLists.txt")
@@ -181,10 +178,10 @@ target_link_libraries(WinnerZ PUBLIC "${WINNERZ_PDFIUM_LIB}")
 target_compile_definitions(WinnerZ PUBLIC WINNERZ_USE_PDFIUM_PREVIEW=1)
 
 if(TARGET freetype)
-    target_link_libraries(WinnerZ PUBLIC nlohmann_json::nlohmann_json freetype harfbuzz harfbuzz-subset)
+    target_link_libraries(WinnerZ PUBLIC winnerz_nlohmann_json freetype harfbuzz harfbuzz-subset)
     target_compile_definitions(WinnerZ PRIVATE WINEXTRACT_USE_FREETYPE=1)
 else()
-    target_link_libraries(WinnerZ PUBLIC nlohmann_json::nlohmann_json harfbuzz)
+    target_link_libraries(WinnerZ PUBLIC winnerz_nlohmann_json harfbuzz)
 endif()
 
 if(ZLIB_FOUND)
