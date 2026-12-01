@@ -32,6 +32,10 @@ void parse_cid_w2_array(const std::string& array_text, WinW2MetricsMap& w2_metri
 
     size_t i = 0;
     while (i < tokens.size()) {
+        if (tokens[i] == "[" || tokens[i] == "]") {
+            ++i;
+            continue;
+        }
         if (i + 1 < tokens.size() && tokens[i + 1] == "[") {
             // Format 1: c [ w1_1y v1_1x v1_1y w1_2y v1_2x v1_2y ... ]
             int cid = std::atoi(tokens[i].c_str());

@@ -1,3 +1,5 @@
+#include <initializer_list>
+
 void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                            WinTextExtractor& extractor,
                            const WinFontUnicodeMap& font_unicode_map,
@@ -18,8 +20,20 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                            const uint32_t* inherited_stroke_color,
                            const WinColorSpaceDef* inherited_fill_space,
                            const WinColorSpaceDef* inherited_stroke_space,
-                           const int* inherited_text_render_mode) {
+                           const int* inherited_text_render_mode,
+                           const float* inherited_line_width,
+                           const WinExtGStateMap* ext_gstate_map,
+                           const WinSceneGraphicsState* inherited_scene_state,
+                           const std::vector<WinSceneClipPath>* inherited_clip_paths,
+                           int inherited_source_content_obj_id,
+                           const WinPagePaintResourceMap* shading_map,
+                           const WinPagePaintResourceMap* pattern_map,
+                           const WinType3CharProcMap* type3_charproc_map,
+                           std::string image_xobject_prefix) {
     if (recursion_depth > 32) {
+        extractor.add_scene_operator_diagnostic(
+            "nested_content_depth_limit", "<nested-content>",
+            "Nested PDF content exceeded WinnerZ's scene interpretation depth limit.");
         return;
     }
 
@@ -28,6 +42,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         global_run_count = 0;
     }
     if (++global_run_count > 2000) {
+        extractor.add_scene_operator_diagnostic(
+            "nested_content_count_limit", "<nested-content>",
+            "Page scene interpretation stopped after reaching the nested-content safety limit.");
         return;
     }
 
@@ -51,6 +68,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         float default_advance = 0.55f;
         bool is_italic = false;
         bool is_bold = false;
+        bool is_serif = true;
+        bool is_mono = false;
         float ascender = 0.8f;
         float descender = -0.2f;
         int bidi = 0;
@@ -59,6 +78,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         WinColorSpaceDef fill_space;
         WinColorSpaceDef stroke_space;
         int render_mode = 0;
+        float line_width = 1.0f;
+        WinSceneGraphicsState scene_state;
+        std::vector<WinSceneClipPath> clip_paths;
     };
     std::vector<GraphicsStateSnapshot> gstate_stack;
     const std::unordered_map<int, std::vector<int>>* active_font_map = nullptr;
@@ -79,6 +101,12 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
     WinColorSpaceDef current_fill_space = make_colorspace_def(WinColorSpaceKind::DeviceGray, 1);
     WinColorSpaceDef current_stroke_space = make_colorspace_def(WinColorSpaceKind::DeviceGray, 1);
     int text_render_mode = 0;
+    float current_line_width = 1.0f;
+    WinSceneGraphicsState current_scene_state;
+    std::vector<WinSceneClipPath> current_clip_paths;
+    std::vector<float> pending_tj_adjustments;
+    int current_source_content_obj_id = inherited_source_content_obj_id;
+    extractor.set_source_content_obj_id(current_source_content_obj_id);
 
     if (inherited_fill_color != nullptr) {
         current_fill_color = *inherited_fill_color;
@@ -96,6 +124,15 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         text_render_mode = *inherited_text_render_mode;
         if (text_render_mode < 0) text_render_mode = 0;
         if (text_render_mode > 7) text_render_mode = 7;
+    }
+    if (inherited_line_width != nullptr && std::isfinite(*inherited_line_width) && *inherited_line_width >= 0.0f) {
+        current_line_width = *inherited_line_width;
+    }
+    if (inherited_scene_state != nullptr) {
+        current_scene_state = *inherited_scene_state;
+    }
+    if (inherited_clip_paths != nullptr) {
+        current_clip_paths = *inherited_clip_paths;
     }
 
     bool clip_has_box = false;
@@ -117,11 +154,20 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
     }
 
     bool pending_clip = false;
+    bool pending_clip_even_odd = false;
     bool path_has_bbox = false;
     Rect path_bbox = {0, 0, 0, 0};
     Vec2 path_current = {0.0f, 0.0f};
     Vec2 path_subpath_start = {0.0f, 0.0f};
     bool path_has_current = false;
+    std::vector<WinScenePathSegment> scene_path;
+
+    auto add_scene_path_segment = [&](char op, std::initializer_list<Vec2> points) {
+        WinScenePathSegment segment;
+        segment.op = op;
+        segment.points.assign(points.begin(), points.end());
+        scene_path.push_back(std::move(segment));
+    };
 
     auto add_path_point = [&](const Vec2& pt) {
         if (!path_has_bbox) {
@@ -141,6 +187,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         path_has_current = false;
         path_current = {0.0f, 0.0f};
         path_subpath_start = {0.0f, 0.0f};
+        scene_path.clear();
     };
 
     auto consume_current_path = [&]() {
@@ -154,8 +201,15 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 current_clip_box.x1 = std::min(current_clip_box.x1, path_bbox.x1);
                 current_clip_box.y1 = std::min(current_clip_box.y1, path_bbox.y1);
             }
+            if (!scene_path.empty()) {
+                WinSceneClipPath clip;
+                clip.path = scene_path;
+                clip.even_odd = pending_clip_even_odd;
+                current_clip_paths.push_back(std::move(clip));
+            }
         }
         pending_clip = false;
+        pending_clip_even_odd = false;
         reset_current_path();
     };
 
@@ -220,6 +274,13 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
 
     struct ActualTextState {
         std::vector<int> text;
+        std::string tag;
+        std::vector<std::string> previous_tags;
+        int previous_mcid = -1;
+        std::string previous_optional_name;
+        int previous_optional_obj_id = -1;
+        std::string previous_optional_dictionary;
+        std::string previous_actual_text;
     };
     std::vector<ActualTextState> actual_text_stack;
 
@@ -230,6 +291,63 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             }
         }
         return nullptr;
+    };
+
+    auto begin_marked_content = [&](const std::vector<PdfToken>& op_tokens, ActualTextState& state) {
+        state.previous_tags = current_scene_state.marked_content_tags;
+        state.previous_mcid = current_scene_state.marked_content_id;
+        state.previous_optional_name = current_scene_state.optional_content_name;
+        state.previous_optional_obj_id = current_scene_state.optional_content_obj_id;
+        state.previous_optional_dictionary = current_scene_state.optional_content_dictionary;
+        state.previous_actual_text = current_scene_state.actual_text;
+        for (const auto& token : op_tokens) {
+            if (token.type == PdfToken::Type::Name) { state.tag = token.name; break; }
+        }
+        if (!state.tag.empty()) current_scene_state.marked_content_tags.push_back(state.tag);
+
+        for (const auto& token : op_tokens) {
+            if (token.type != PdfToken::Type::Dictionary || token.dict.empty()) continue;
+            const auto entries = parse_pdf_dict_entries(token.dict);
+            const auto mcid = entries.find("MCID");
+            if (mcid != entries.end()) {
+                current_scene_state.marked_content_id = static_cast<int>(std::strtol(mcid->second.c_str(), nullptr, 10));
+            }
+            std::string actual_text;
+            if (extract_actual_text_from_dict(token.dict, actual_text)) {
+                current_scene_state.actual_text = std::move(actual_text);
+            }
+            const auto oc = entries.find("OC");
+            if (oc != entries.end()) {
+                current_scene_state.optional_content_dictionary = token.dict;
+                const std::string value = trim_copy(oc->second);
+                if (!value.empty() && value[0] == '/') current_scene_state.optional_content_name = value.substr(1);
+                int object_id = 0, generation = 0;
+                if (wz_parse_obj_ref(value.c_str(), object_id, generation) && object_id > 0) {
+                    current_scene_state.optional_content_obj_id = object_id;
+                }
+            }
+            break;
+        }
+        // BDC can reference a named /Properties entry rather than an inline
+        // dictionary. Retain the property name and tag for later resolution.
+        if (state.tag == "OC") {
+            bool saw_tag = false;
+            for (const auto& token : op_tokens) {
+                if (token.type != PdfToken::Type::Name) continue;
+                if (!saw_tag) { saw_tag = true; continue; }
+                current_scene_state.optional_content_name = token.name;
+                break;
+            }
+        }
+    };
+
+    auto end_marked_content = [&](const ActualTextState& state) {
+        current_scene_state.marked_content_tags = state.previous_tags;
+        current_scene_state.marked_content_id = state.previous_mcid;
+        current_scene_state.optional_content_name = state.previous_optional_name;
+        current_scene_state.optional_content_obj_id = state.previous_optional_obj_id;
+        current_scene_state.optional_content_dictionary = state.previous_optional_dictionary;
+        current_scene_state.actual_text = state.previous_actual_text;
     };
 
     auto decode_actualtext_from_operands = [&](const std::vector<PdfToken>& op_tokens) -> std::vector<int> {
@@ -517,6 +635,45 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             return false;
         }
 
+        if (active_space.kind == WinColorSpaceKind::Indexed) {
+            const WinColorSpaceDef* base = active_space.indexed_base_space.get();
+            const int base_components = base != nullptr
+                ? base->component_count : active_space.alt_component_count;
+            if (base == nullptr || base_components <= 0 ||
+                active_space.indexed_high_value < 0 ||
+                active_space.indexed_lookup.empty()) {
+                return false;
+            }
+
+            const long requested_index = std::lround(comps.front());
+            const int index = static_cast<int>(std::max<long>(
+                0, std::min<long>(active_space.indexed_high_value, requested_index)));
+            const size_t offset = static_cast<size_t>(index) *
+                                  static_cast<size_t>(base_components);
+            if (offset + static_cast<size_t>(base_components) >
+                active_space.indexed_lookup.size()) {
+                return false;
+            }
+
+            std::vector<float> base_comps;
+            base_comps.reserve(static_cast<size_t>(base_components));
+            for (int component = 0; component < base_components; ++component) {
+                const float sample = static_cast<float>(
+                    active_space.indexed_lookup[offset + static_cast<size_t>(component)]) / 255.0f;
+                if (base->kind == WinColorSpaceKind::Lab) {
+                    base_comps.push_back(component == 0 ? sample * 100.0f
+                                                        : sample * 200.0f - 100.0f);
+                } else {
+                    base_comps.push_back(sample);
+                }
+            }
+
+            if (set_color_from_components(base->kind, base_comps, base, out_color)) {
+                return true;
+            }
+            return set_color_from_components(base->alt_kind, base_comps, base, out_color);
+        }
+
         WinColorSpaceKind kind = active_space.kind;
         if (kind == WinColorSpaceKind::Pattern && active_space.alt_kind != WinColorSpaceKind::Unknown) {
             kind = active_space.alt_kind;
@@ -610,6 +767,64 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         return set_color_from_components(WinColorSpaceKind::DeviceGray, comps, &active_space, out_color);
     };
 
+    auto color_space_label = [](WinColorSpaceKind kind) -> const char* {
+        switch (kind) {
+            case WinColorSpaceKind::DeviceGray: return "DeviceGray";
+            case WinColorSpaceKind::DeviceRGB: return "DeviceRGB";
+            case WinColorSpaceKind::DeviceCMYK: return "DeviceCMYK";
+            case WinColorSpaceKind::Lab: return "Lab";
+            case WinColorSpaceKind::ICCBased: return "ICCBased";
+            case WinColorSpaceKind::Indexed: return "Indexed";
+            case WinColorSpaceKind::Separation: return "Separation";
+            case WinColorSpaceKind::DeviceN: return "DeviceN";
+            case WinColorSpaceKind::Pattern: return "Pattern";
+            default: return "Unknown";
+        }
+    };
+    auto capture_color_components = [&](const WinColorSpaceDef& space,
+                                        const std::vector<PdfToken>& op_tokens,
+                                        bool fill,
+                                        const std::string& explicit_name = std::string()) {
+        std::vector<float> components;
+        for (const auto& token : op_tokens) {
+            if (token.type == PdfToken::Type::Number) components.push_back(static_cast<float>(token.number));
+        }
+        if (fill) {
+            current_scene_state.fill_color_space = explicit_name.empty() ? color_space_label(space.kind) : explicit_name;
+            current_scene_state.fill_color_components = std::move(components);
+        } else {
+            current_scene_state.stroke_color_space = explicit_name.empty() ? color_space_label(space.kind) : explicit_name;
+            current_scene_state.stroke_color_components = std::move(components);
+        }
+    };
+
+    auto capture_pattern_paint = [&](const WinColorSpaceDef& active_space,
+                                     const std::vector<PdfToken>& op_tokens,
+                                     bool fill) {
+        std::string& name = fill ? current_scene_state.fill_pattern_name : current_scene_state.stroke_pattern_name;
+        int& object_id = fill ? current_scene_state.fill_pattern_obj_id : current_scene_state.stroke_pattern_obj_id;
+        std::string& dictionary = fill ? current_scene_state.fill_pattern_dictionary : current_scene_state.stroke_pattern_dictionary;
+        std::vector<uint8_t>& pattern_stream = fill ? current_scene_state.fill_pattern_stream : current_scene_state.stroke_pattern_stream;
+        name.clear();
+        object_id = -1;
+        dictionary.clear();
+        pattern_stream.clear();
+        if (active_space.kind != WinColorSpaceKind::Pattern) return;
+
+        for (auto it = op_tokens.rbegin(); it != op_tokens.rend(); ++it) {
+            if (it->type == PdfToken::Type::Name) {
+                name = it->name;
+                break;
+            }
+        }
+        if (name.empty() || pattern_map == nullptr) return;
+        const auto found = pattern_map->find(name);
+        if (found == pattern_map->end()) return;
+        object_id = found->second.obj_id;
+        dictionary = found->second.dictionary;
+        if (found->second.stream) pattern_stream = *found->second.stream;
+    };
+
     auto guess_bidi_level = [](int bidiclass, int cur_bidi) -> int {
         switch (bidiclass) {
             case UCDN_BIDI_CLASS_L: return 0;
@@ -650,8 +865,11 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         const float fs = st.font_size;
         const float rise = st.text_rise;
         const float h_scale = st.h_scale / 100.0f;
+        const float fallback_advance = std::isfinite(adv) && std::fabs(adv) > 0.0001f
+            ? adv : active_default_advance;
+        const float text_scale_x = st.wmode == 1 ? fs : fs * h_scale;
         float stm[6] = {
-            fs * h_scale * st.tm[0], fs * h_scale * st.tm[1],
+            text_scale_x * st.tm[0], text_scale_x * st.tm[1],
             fs * st.tm[2], fs * st.tm[3],
             rise * st.tm[2] + st.tm[4],
             rise * st.tm[3] + st.tm[5]
@@ -665,73 +883,99 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         m[4] = stm[4] * ctm[0] + stm[5] * ctm[2] + ctm[4];
         m[5] = stm[4] * ctm[1] + stm[5] * ctm[3] + ctm[5];
 
-        const bool actualtext_clipped = clip_has_box && glyph_entirely_outside_box(
-            m,
-            adv,
-            st.wmode,
-            active_ascender,
-            active_descender,
-            current_clip_box);
+        for (int cp : text) {
+            if (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                continue;
+            }
 
-        if (!actualtext_clipped) {
-            for (int cp : text) {
-                if (cp <= 0 || cp > 0x10FFFF) {
-                    continue;
-                }
+            const int bidi_class = ucdn_get_bidi_class(static_cast<uint32_t>(cp));
+            active_bidi = guess_bidi_level(bidi_class, active_bidi);
 
-                int bidi_class = ucdn_get_bidi_class(static_cast<uint32_t>(cp));
-                active_bidi = guess_bidi_level(bidi_class, active_bidi);
-
-                float adv = 0.0f;
-                // calculate adv from font_width_map
-                auto it = font_width_map.find(st.font_name);
-                if (it != font_width_map.end()) {
-                    auto w_it = it->second->find(cp);
-                    if (w_it != it->second->end()) {
-                        adv = w_it->second;
+            // ActualText contains Unicode, while PDF width maps use the
+            // original character code (or CID). Resolve it through the active
+            // resource alias and keep lookup values in their normalized em
+            // units; they must not be divided by 1000 again.
+            int pdf_code = cp;
+            bool found_pdf_code = false;
+            if (active_font_map != nullptr) {
+                auto direct = active_font_map->find(cp);
+                if (direct != active_font_map->end() &&
+                    std::find(direct->second.begin(), direct->second.end(), cp) != direct->second.end()) {
+                    found_pdf_code = true;
+                } else {
+                    int best_code = -1;
+                    for (const auto& mapping : *active_font_map) {
+                        if (mapping.second.size() == 1 && mapping.second.front() == cp &&
+                            (best_code < 0 || mapping.first < best_code)) {
+                            best_code = mapping.first;
+                        }
+                    }
+                    if (best_code >= 0) {
+                        pdf_code = best_code;
+                        found_pdf_code = true;
                     }
                 }
-                
-                float adv_unscaled = adv / 1000.0f;
-                if (st.font_size > 0.001f || st.font_size < -0.001f) {
-                    adv_unscaled += st.char_spacing / st.font_size;
-                    if (cp == 32) adv_unscaled += st.word_spacing / st.font_size;
-                }
-
-                // skip rendering if outside clip box
-                if (actualtext_clipped) {
-                    continue;
-                }
-
-                float m_copy[6] = {m[0], m[1], m[2], m[3], m[4], m[5]};
-                extractor.add_char(
-                    cp,
-                    0.0f,
-                    0.0f,
-                    adv_unscaled,
-                    m_copy,
-                    st.font_name,
-                    st.font_size,
-                    current_text_color(),
-                    active_is_bold, active_is_italic, active_is_serif, active_is_mono, st.wmode,
-                    active_ascender, active_descender, active_bidi,
-                    true);
-
-                // apply scaling and character spacing for the NEXT character
-                adv = (adv / 1000.0f) * st.font_size + st.char_spacing;
-                if (cp == 32) adv += st.word_spacing;
-                adv *= (st.h_scale / 100.0f);
-                
-                //old
-
-                /*
-                st.tm[4] += adv * st.tm[0];
-                st.tm[5] += adv * st.tm[1];
-                */
-                // new
-                m[4] += adv * m[0];
-                m[5] += adv * m[1];
             }
+
+            float advance_em = fallback_advance;
+            WinW2Metrics vertical_metrics;
+            if (st.wmode == 1) {
+                if (active_w2_map != nullptr) {
+                    auto w2_it = active_w2_map->find(pdf_code);
+                    if (w2_it == active_w2_map->end()) w2_it = active_w2_map->find(-1);
+                    if (w2_it != active_w2_map->end()) {
+                        vertical_metrics = w2_it->second;
+                        advance_em = vertical_metrics.w2_y;
+                    }
+                }
+            } else if (active_width_map != nullptr) {
+                auto width_it = active_width_map->end();
+                if (found_pdf_code || cp <= 0xFF) {
+                    width_it = active_width_map->find(pdf_code);
+                }
+                if (width_it != active_width_map->end()) {
+                    advance_em = width_it->second;
+                } else {
+                    auto default_it = active_width_map->find(-1);
+                    if (default_it != active_width_map->end()) advance_em = default_it->second;
+                }
+            }
+
+            float glyph_m[6] = {m[0], m[1], m[2], m[3], m[4], m[5]};
+            if (st.wmode == 1) {
+                const float dx_text = -vertical_metrics.v_y * fs * st.tm[2] -
+                                      vertical_metrics.v_x * fs * st.tm[0];
+                const float dy_text = -vertical_metrics.v_y * fs * st.tm[3] -
+                                      vertical_metrics.v_x * fs * st.tm[1];
+                glyph_m[4] += dx_text * ctm[0] + dy_text * ctm[2];
+                glyph_m[5] += dx_text * ctm[1] + dy_text * ctm[3];
+            }
+
+            const bool actualtext_clipped = clip_has_box && glyph_entirely_outside_box(
+                glyph_m, advance_em, st.wmode, active_ascender, active_descender, current_clip_box);
+            if (!actualtext_clipped) {
+                float adv_unscaled = advance_em;
+                if (std::fabs(fs) > 0.001f) {
+                    adv_unscaled += st.char_spacing / fs;
+                    if (cp == 32 && st.wmode == 0) adv_unscaled += st.word_spacing / fs;
+                }
+
+                extractor.add_char(
+                    cp, 0.0f, 0.0f, adv_unscaled, glyph_m,
+                    st.font_name, st.font_size, current_text_color(),
+                    active_is_bold, active_is_italic, active_is_serif, active_is_mono, st.wmode,
+                    active_ascender, active_descender, active_bidi, true);
+            }
+
+            // Advance the text cursor in text space, then transform the
+            // translation by CTM exactly once, matching regular text emission.
+            float step = advance_em * fs + st.char_spacing;
+            if (cp == 32 && st.wmode == 0) step += st.word_spacing;
+            if (st.wmode == 0) step *= h_scale;
+            const float dx_text = st.wmode == 1 ? step * st.tm[2] : step * st.tm[0];
+            const float dy_text = st.wmode == 1 ? step * st.tm[3] : step * st.tm[1];
+            m[4] += dx_text * ctm[0] + dy_text * ctm[2];
+            m[5] += dx_text * ctm[1] + dy_text * ctm[3];
         }
 
         text.clear();
@@ -745,6 +989,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             float m[6] = {1, 0, 0, 1, 0, 0};
             bool clipped = false;
             bool cid_fallback = false;
+            int trace_index = -1;
+            WinTextTraceGlyph trace;
         };
 
         auto code_in_codespace = [](uint32_t code_value, int nbytes, const std::vector<WinCodeSpaceRange>& ranges) {
@@ -795,7 +1041,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             return false;
         };
 
-        auto emit_rune = [&](int rune, float adv, const float in_m[6], bool has_real_glyph, bool preserve_bidi = false) {
+        auto emit_rune = [&](int rune, float adv, const float in_m[6], bool has_real_glyph,
+                             bool preserve_bidi = false, int trace_index = -1) {
             auto dispatch_char = [&](int cp, float char_adv, bool is_primary, bool keep_current_bidi) {
                 if (cp <= 0 || cp > 0x10FFFF) {
                     cp = 0xFFFD; 
@@ -817,7 +1064,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                     st.font_name, st.font_size, used_color,
                     active_is_bold, active_is_italic, active_is_serif, active_is_mono, st.wmode,
                     active_ascender, active_descender, active_bidi,
-                    is_primary);
+                    is_primary, trace_index);
             };
 
                     dispatch_char(rune, adv, has_real_glyph, preserve_bidi);
@@ -999,6 +1246,10 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             float ty = 0.0f;
             float adv_unscaled = glyph_adv;
 
+            const float text_matrix_before[6] = {
+                st.tm[0], st.tm[1], st.tm[2], st.tm[3], st.tm[4], st.tm[5]
+            };
+
             if (st.wmode == 0) {
                 tx = (glyph_adv * fs + st.char_spacing) * h_scale;
                 if (is_word_space) {
@@ -1037,6 +1288,169 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             item.m[3] = m[3]; item.m[4] = m[4]; item.m[5] = m[5];
             item.clipped = glyph_clipped;
             item.cid_fallback = cid_fallback;
+
+            item.trace.pdf_char_code = code;
+            item.trace.unicode = item.unicode_seq;
+            item.trace.font_resource = st.font_resource;
+            item.trace.font_name = st.font_name;
+            for (int k = 0; k < 6; ++k) {
+                item.trace.text_matrix[static_cast<size_t>(k)] = text_matrix_before[k];
+                item.trace.ctm[static_cast<size_t>(k)] = ctm[k];
+                item.trace.glyph_matrix[static_cast<size_t>(k)] = m[k];
+            }
+            item.trace.tj_adjustments_before = std::move(pending_tj_adjustments);
+            pending_tj_adjustments.clear();
+            item.trace.font_size = fs;
+            item.trace.ascender = active_ascender;
+            item.trace.descender = active_descender;
+            item.trace.natural_advance_em = glyph_adv;
+            item.trace.char_spacing = st.char_spacing;
+            item.trace.word_spacing = st.word_spacing;
+            item.trace.horizontal_scaling = st.h_scale;
+            item.trace.text_rise = rise;
+            item.trace.writing_mode = st.wmode;
+            item.trace.text_render_mode = text_render_mode;
+            item.trace.stroke_line_width = current_line_width;
+            item.trace.stroke_miter_limit = current_scene_state.miter_limit;
+            item.trace.rendering_intent = current_scene_state.rendering_intent;
+            item.trace.flatness_tolerance = current_scene_state.flatness_tolerance;
+            item.trace.fill_color = current_fill_color;
+            item.trace.stroke_color = current_stroke_color;
+            item.trace.fill_color_space = current_scene_state.fill_color_space.empty() ? color_space_label(current_fill_space.kind) : current_scene_state.fill_color_space;
+            item.trace.fill_color_components = current_scene_state.fill_color_components;
+            item.trace.stroke_color_space = current_scene_state.stroke_color_space.empty() ? color_space_label(current_stroke_space.kind) : current_scene_state.stroke_color_space;
+            item.trace.stroke_color_components = current_scene_state.stroke_color_components;
+            item.trace.marked_content_tags = current_scene_state.marked_content_tags;
+            item.trace.marked_content_id = current_scene_state.marked_content_id;
+            item.trace.optional_content_name = current_scene_state.optional_content_name;
+            item.trace.optional_content_obj_id = current_scene_state.optional_content_obj_id;
+            item.trace.optional_content_dictionary = current_scene_state.optional_content_dictionary;
+            item.trace.fill_alpha = current_scene_state.fill_alpha;
+            item.trace.stroke_alpha = current_scene_state.stroke_alpha;
+            item.trace.alpha_is_shape = current_scene_state.alpha_is_shape;
+            item.trace.text_knockout = current_scene_state.text_knockout;
+            item.trace.blend_mode = current_scene_state.blend_mode;
+            item.trace.blend_mode_raw = current_scene_state.blend_mode_raw;
+            item.trace.soft_mask_mode = current_scene_state.soft_mask_mode;
+            item.trace.soft_mask_obj_id = current_scene_state.soft_mask_obj_id;
+            item.trace.soft_mask_dictionary = current_scene_state.soft_mask_dictionary;
+            item.trace.soft_mask_transfer_obj_id = current_scene_state.soft_mask_transfer_obj_id;
+            item.trace.soft_mask_background = current_scene_state.soft_mask_background;
+            item.trace.overprint_fill = current_scene_state.overprint_fill;
+            item.trace.overprint_stroke = current_scene_state.overprint_stroke;
+            item.trace.overprint_mode = current_scene_state.overprint_mode;
+            item.trace.has_overprint_fill = current_scene_state.has_overprint_fill;
+            item.trace.has_overprint_stroke = current_scene_state.has_overprint_stroke;
+            item.trace.has_overprint_mode = current_scene_state.has_overprint_mode;
+            item.trace.transparency_group_obj_id = current_scene_state.transparency_group_obj_id;
+            item.trace.transparency_group_color_space = current_scene_state.transparency_group_color_space;
+            item.trace.transparency_group_dictionary = current_scene_state.transparency_group_dictionary;
+            item.trace.transparency_group_isolated = current_scene_state.transparency_group_isolated;
+            item.trace.transparency_group_knockout = current_scene_state.transparency_group_knockout;
+            item.trace.has_transparency_group = current_scene_state.has_transparency_group;
+            item.trace.actual_text = current_scene_state.actual_text;
+            item.trace.word_space = is_word_space;
+            item.trace.clipped = glyph_clipped;
+            item.trace.has_clip_box = clip_has_box;
+            item.trace.clip_box = current_clip_box;
+            item.trace.clip_paths = current_clip_paths;
+            const float dx_text = tx * text_matrix_before[0] + ty * text_matrix_before[2];
+            const float dy_text = tx * text_matrix_before[1] + ty * text_matrix_before[3];
+            item.trace.advance_x = dx_text * ctm[0] + dy_text * ctm[2];
+            item.trace.advance_y = dx_text * ctm[1] + dy_text * ctm[3];
+            {
+                const float x0 = m[4];
+                const float y0 = m[5];
+                const float x1 = x0 + item.trace.advance_x;
+                const float y1 = y0 + item.trace.advance_y;
+                Vec2 up;
+                Vec2 down;
+                if (st.wmode == 1) {
+                    up = {m[0], m[1]};
+                    down = {0.0f, 0.0f};
+                } else {
+                    up = {m[2] * active_ascender, m[3] * active_ascender};
+                    down = {m[2] * active_descender, m[3] * active_descender};
+                }
+                item.trace.quad.ul = {x0 + up.x, y0 + up.y};
+                item.trace.quad.ur = {x1 + up.x, y1 + up.y};
+                item.trace.quad.ll = {x0 + down.x, y0 + down.y};
+                item.trace.quad.lr = {x1 + down.x, y1 + down.y};
+                const auto& q = item.trace.quad;
+                item.trace.quad_bbox = {
+                    (std::min)({q.ul.x, q.ur.x, q.ll.x, q.lr.x}),
+                    (std::min)({q.ul.y, q.ur.y, q.ll.y, q.lr.y}),
+                    (std::max)({q.ul.x, q.ur.x, q.ll.x, q.lr.x}),
+                    (std::max)({q.ul.y, q.ur.y, q.ll.y, q.lr.y})};
+                item.trace.baseline_end = {x1, y1};
+                const float advance_len = std::hypot(item.trace.advance_x, item.trace.advance_y);
+                if (advance_len > 0.0001f) {
+                    item.trace.direction = {item.trace.advance_x / advance_len,
+                                            item.trace.advance_y / advance_len};
+                } else {
+                    const float axis_x = st.wmode == 1 ? -m[2] : m[0];
+                    const float axis_y = st.wmode == 1 ? -m[3] : m[1];
+                    const float axis_len = std::hypot(axis_x, axis_y);
+                    if (axis_len > 0.0001f) {
+                        item.trace.direction = {axis_x / axis_len, axis_y / axis_len};
+                    }
+                }
+                item.trace.has_quad = true;
+            }
+            extractor.set_source_content_obj_id(current_source_content_obj_id);
+            const int glyph_trace_index = extractor.add_text_trace_glyph(item.trace);
+            item.trace_index = glyph_trace_index;
+
+            // Type 3 fonts define each glyph as a small PDF graphics program.
+            // Execute that CharProc with FontMatrix composed into this glyph's
+            // text rendering matrix so the resulting paths land in page space.
+            if (!glyph_clipped && text_render_mode != 3 && text_render_mode != 7 &&
+                type3_charproc_map) {
+                const auto font_it = type3_charproc_map->find(st.font_resource);
+                if (font_it != type3_charproc_map->end()) {
+                    const auto proc_it = font_it->second.find(code);
+                    if (proc_it != font_it->second.end() && proc_it->second.decoded &&
+                        !proc_it->second.decoded_program.empty()) {
+                        float glyph_ctm[6];
+                        matrix_multiply(proc_it->second.font_matrix.data(), m, glyph_ctm);
+                        const int glyph_source_obj_id = proc_it->second.charproc_object_id > 0
+                            ? proc_it->second.charproc_object_id : current_source_content_obj_id;
+                        const int previous_active_trace_index = extractor.active_text_trace_index();
+                        extractor.set_active_text_trace_index(glyph_trace_index);
+                        WinPdfInterpreter::run(proc_it->second.decoded_program,
+                                               extractor,
+                                               font_unicode_map,
+                                               font_width_map,
+                                               font_code_bytes_map,
+                                               font_codespace_map,
+                                               font_matrix_map,
+                                               font_vertical_metrics_map,
+                                               font_w2_map,
+                                               color_space_map,
+                                               form_xobject_map,
+                                               image_xobject_map,
+                                               glyph_ctm,
+                                               recursion_depth + 1,
+                                               page_mediabox,
+                                               clip_has_box ? &current_clip_box : nullptr,
+                                               &current_fill_color,
+                                               &current_stroke_color,
+                                               &current_fill_space,
+                                               &current_stroke_space,
+                                               &text_render_mode,
+                                               &current_line_width,
+                                               ext_gstate_map,
+                                               &current_scene_state,
+                                               &current_clip_paths,
+                                               glyph_source_obj_id,
+                                               shading_map,
+                                               pattern_map,
+                                               type3_charproc_map,
+                                               image_xobject_prefix);
+                        extractor.set_active_text_trace_index(previous_active_trace_index);
+                    }
+                }
+            }
             glyphs.push_back(std::move(item));
         }
 
@@ -1045,9 +1459,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         if (at == nullptr || at->text.empty()) {
             for (const auto& item : glyphs) {
                 if (item.clipped || item.primary == 0) continue;
-                emit_rune(item.primary, item.adv, item.m, true, item.cid_fallback);
+                emit_rune(item.primary, item.adv, item.m, true, item.cid_fallback, item.trace_index);
                 for (size_t si = 1; si < item.unicode_seq.size(); ++si) {
-                    emit_rune(item.unicode_seq[si], 0.0f, item.m, false);
+                    emit_rune(item.unicode_seq[si], 0.0f, item.m, false, false, item.trace_index);
                 }
             }
             return;
@@ -1068,7 +1482,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
 
         if (start != 0) {
             for (size_t i = 0; i < start; ++i) {
-                if (!glyphs[i].clipped && glyphs[i].primary != 0) emit_rune(glyphs[i].primary, glyphs[i].adv, glyphs[i].m, true);
+                if (!glyphs[i].clipped && glyphs[i].primary != 0) emit_rune(glyphs[i].primary, glyphs[i].adv, glyphs[i].m, true, false, glyphs[i].trace_index);
             }
         }
 
@@ -1093,9 +1507,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             }
 
             if (rune != -1) {
-                emit_rune(rune, glyphs[i].adv, glyphs[i].m, true);
+                emit_rune(rune, glyphs[i].adv, glyphs[i].m, true, false, glyphs[i].trace_index);
             } else if (glyphs[i].primary != 0) {
-                emit_rune(glyphs[i].primary, glyphs[i].adv, glyphs[i].m, false);
+                emit_rune(glyphs[i].primary, glyphs[i].adv, glyphs[i].m, false, false, glyphs[i].trace_index);
             }
         }
 
@@ -1123,7 +1537,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
 
         if (end != glyphs.size()) {
             for (size_t i = end; i < glyphs.size(); ++i) {
-                if (!glyphs[i].clipped && glyphs[i].primary != 0) emit_rune(glyphs[i].primary, glyphs[i].adv, glyphs[i].m, true);
+                if (!glyphs[i].clipped && glyphs[i].primary != 0) emit_rune(glyphs[i].primary, glyphs[i].adv, glyphs[i].m, true, false, glyphs[i].trace_index);
             }
         }
 
@@ -1132,7 +1546,32 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
 
 
     for (size_t i = 0; i < stream.size();) {
-        skip_ws_and_comments(stream, i);
+        while (i < stream.size() && is_white(stream[i])) ++i;
+        if (i < stream.size() && stream[i] == '%') {
+            const size_t comment_start = i;
+            while (i < stream.size() && stream[i] != '\r' && stream[i] != '\n') ++i;
+            static constexpr char kSourceMarker[] = "%WINNERZ_SCENE_CONTENT_SOURCE_ID";
+            const size_t marker_len = sizeof(kSourceMarker) - 1;
+            const size_t comment_len = i - comment_start;
+            if (comment_len >= marker_len &&
+                std::equal(kSourceMarker, kSourceMarker + marker_len,
+                           reinterpret_cast<const char*>(stream.data() + comment_start))) {
+                size_t p = comment_start + marker_len;
+                while (p < i && is_white(stream[p])) ++p;
+                int object_id = 0;
+                bool have_digits = false;
+                while (p < i && stream[p] >= '0' && stream[p] <= '9') {
+                    have_digits = true;
+                    object_id = object_id * 10 + static_cast<int>(stream[p] - '0');
+                    ++p;
+                }
+                if (have_digits && object_id > 0) current_source_content_obj_id = object_id;
+            }
+            if (i < stream.size() && stream[i] == '\r') ++i;
+            if (i < stream.size() && stream[i] == '\n') ++i;
+            extractor.set_source_content_obj_id(current_source_content_obj_id);
+            continue;
+        }
         if (i >= stream.size()) {
             break;
         }
@@ -1148,14 +1587,154 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             continue;
         }
 
+        const size_t operator_offset = i;
         std::string op = parse_operator(stream, i);
         if (op.empty()) {
             ++i;
             continue;
         }
 
-        if (op == "BI") {
-            skip_inline_image(stream, i);
+        if (op == "BX" || op == "EX" || op == "d0") {
+            // Compatibility delimiters and the Type 3 width-only metric op do
+            // not produce visible scene objects.
+        } else if (op == "d1") {
+            // Type 3 glyph metric operator: retain its declared ink bounds as
+            // the glyph-local clipping path before executing later CharProc ops.
+            bool has_numeric_metric_operands = operands.size() >= 6;
+            if (has_numeric_metric_operands) {
+                for (size_t k = operands.size() - 6; k < operands.size(); ++k) {
+                    if (operands[k].type != PdfToken::Type::Number) {
+                        has_numeric_metric_operands = false;
+                        break;
+                    }
+                }
+            }
+            if (has_numeric_metric_operands) {
+                const size_t n = operands.size();
+                const float llx = static_cast<float>(operands[n - 4].number);
+                const float lly = static_cast<float>(operands[n - 3].number);
+                const float urx = static_cast<float>(operands[n - 2].number);
+                const float ury = static_cast<float>(operands[n - 1].number);
+                const Vec2 p0 = apply_matrix_to_point(ctm, llx, lly);
+                const Vec2 p1 = apply_matrix_to_point(ctm, urx, lly);
+                const Vec2 p2 = apply_matrix_to_point(ctm, urx, ury);
+                const Vec2 p3 = apply_matrix_to_point(ctm, llx, ury);
+                WinSceneClipPath glyph_clip;
+                glyph_clip.path = {{'M', {p0}}, {'L', {p1}}, {'L', {p2}}, {'L', {p3}}, {'Z', {}}};
+                current_clip_paths.push_back(std::move(glyph_clip));
+                const Rect glyph_box = {
+                    (std::min)({p0.x, p1.x, p2.x, p3.x}),
+                    (std::min)({p0.y, p1.y, p2.y, p3.y}),
+                    (std::max)({p0.x, p1.x, p2.x, p3.x}),
+                    (std::max)({p0.y, p1.y, p2.y, p3.y})};
+                if (!clip_has_box) {
+                    current_clip_box = glyph_box;
+                    clip_has_box = true;
+                } else {
+                    current_clip_box.x0 = (std::max)(current_clip_box.x0, glyph_box.x0);
+                    current_clip_box.y0 = (std::max)(current_clip_box.y0, glyph_box.y0);
+                    current_clip_box.x1 = (std::min)(current_clip_box.x1, glyph_box.x1);
+                    current_clip_box.y1 = (std::min)(current_clip_box.y1, glyph_box.y1);
+                }
+            }
+        } else if (op == "BI") {
+            const size_t dictionary_start = i;
+            size_t dictionary_end = i;
+            bool found_id = false;
+            while (i < stream.size()) {
+                skip_ws_and_comments(stream, i);
+                if (is_inline_image_id_token(stream, i)) {
+                    dictionary_end = i;
+                    i += 2;
+                    if (i < stream.size() && stream[i] == '\r') {
+                        ++i;
+                        if (i < stream.size() && stream[i] == '\n') ++i;
+                    } else if (i < stream.size() && stream[i] == '\n') {
+                        ++i;
+                    } else if (i < stream.size() && is_white(stream[i])) {
+                        ++i;
+                    }
+                    found_id = true;
+                    break;
+                }
+                PdfToken ignored;
+                if (parse_operand(stream, i, ignored)) continue;
+                const std::string ignored_operator = parse_operator(stream, i);
+                if (ignored_operator.empty() && i < stream.size()) ++i;
+            }
+
+            if (!found_id) {
+                extractor.add_scene_operator_diagnostic(
+                    "malformed_inline_image", "BI",
+                    "Inline image dictionary ended without an ID operator.", operator_offset);
+                i = stream.size();
+            } else {
+                const size_t data_start = i;
+                size_t data_end = stream.size();
+                size_t ei_end = stream.size();
+                while (i + 1 < stream.size()) {
+                    if (is_inline_image_ei_token(stream, i)) {
+                        data_end = i;
+                        ei_end = i + 2;
+                        break;
+                    }
+                    ++i;
+                }
+                if (data_end == stream.size()) {
+                    extractor.add_scene_operator_diagnostic(
+                        "malformed_inline_image", "BI",
+                        "Inline image data ended without a matching EI operator.", operator_offset);
+                    i = stream.size();
+                } else {
+                    // The whitespace immediately before EI is the token separator,
+                    // not part of the encoded image sample bytes.
+                    if (data_end > data_start && is_white(stream[data_end - 1])) {
+                        const uint8_t last = stream[data_end - 1];
+                        --data_end;
+                        if (last == '\n' && data_end > data_start && stream[data_end - 1] == '\r') --data_end;
+                    }
+                    const std::string raw_dict(reinterpret_cast<const char*>(stream.data() + dictionary_start),
+                                               dictionary_end - dictionary_start);
+                    const std::string wrapped_dict = "<< " + raw_dict + " >>";
+                    const auto entries = parse_pdf_dict_entries(wrapped_dict);
+                    auto inline_int = [&](const char* key, int fallback) {
+                        const auto it = entries.find(key);
+                        if (it == entries.end()) return fallback;
+                        float value = static_cast<float>(fallback);
+                        if (!parse_float_token_strict(it->second, value) || !std::isfinite(value)) return fallback;
+                        return static_cast<int>(std::lround(value));
+                    };
+                    auto inline_name = [&](const char* key) {
+                        const auto it = entries.find(key);
+                        if (it == entries.end()) return std::string();
+                        std::string value = trim_copy(it->second);
+                        if (!value.empty() && value.front() == '/') value.erase(value.begin());
+                        return value;
+                    };
+                    std::vector<uint8_t> encoded;
+                    if (data_end > data_start) {
+                        encoded.assign(stream.begin() + static_cast<std::ptrdiff_t>(data_start),
+                                       stream.begin() + static_cast<std::ptrdiff_t>(data_end));
+                    }
+                    const Vec2 p0 = apply_matrix_to_point(ctm, 0, 0);
+                    const Vec2 p1 = apply_matrix_to_point(ctm, 1, 0);
+                    const Vec2 p2 = apply_matrix_to_point(ctm, 1, 1);
+                    const Vec2 p3 = apply_matrix_to_point(ctm, 0, 1);
+                    const Rect bbox = {
+                        std::min({p0.x, p1.x, p2.x, p3.x}), std::min({p0.y, p1.y, p2.y, p3.y}),
+                        std::max({p0.x, p1.x, p2.x, p3.x}), std::max({p0.y, p1.y, p2.y, p3.y})};
+                    const std::string filter_raw = [&]() {
+                        const auto it = entries.find("F");
+                        return it == entries.end() ? std::string() : trim_copy(it->second);
+                    }();
+                    extractor.set_source_content_obj_id(current_source_content_obj_id);
+                    extractor.add_scene_inline_image(
+                        bbox, ctm, clip_has_box, current_clip_box, current_clip_paths, current_scene_state,
+                        wrapped_dict, std::move(encoded), inline_int("W", 0), inline_int("H", 0),
+                        inline_int("BPC", 0), inline_name("CS"), filter_raw);
+                    i = ei_end;
+                }
+            }
         } else if (op == "BT") {
             in_text_object = true;
             set_identity(st.tm);
@@ -1176,6 +1755,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             snap.default_advance = active_default_advance;
             snap.is_italic = active_is_italic;
             snap.is_bold = active_is_bold;
+            snap.is_serif = active_is_serif;
+            snap.is_mono = active_is_mono;
             snap.ascender = active_ascender;
             snap.descender = active_descender;
             snap.bidi = active_bidi;
@@ -1184,6 +1765,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             snap.fill_space = current_fill_space;
             snap.stroke_space = current_stroke_space;
             snap.render_mode = text_render_mode;
+            snap.line_width = current_line_width;
+            snap.scene_state = current_scene_state;
+            snap.clip_paths = current_clip_paths;
             gstate_stack.push_back(snap);
         } else if (op == "Q") {
             if (!gstate_stack.empty()) {
@@ -1203,6 +1787,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 active_default_advance = top.default_advance;
                 active_is_italic = top.is_italic;
                 active_is_bold = top.is_bold;
+                active_is_serif = top.is_serif;
+                active_is_mono = top.is_mono;
                 active_ascender = top.ascender;
                 active_descender = top.descender;
                 active_bidi = top.bidi;
@@ -1211,6 +1797,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 current_fill_space = top.fill_space;
                 current_stroke_space = top.stroke_space;
                 text_render_mode = top.render_mode;
+                current_line_width = top.line_width;
+                current_scene_state = std::move(top.scene_state);
+                current_clip_paths = std::move(top.clip_paths);
             }
         } else if (op == "cm") {
             if (operands.size() >= 6) {
@@ -1239,6 +1828,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 if (x.type == PdfToken::Type::Number && y.type == PdfToken::Type::Number) {
                     Vec2 p = apply_matrix_to_point(ctm, static_cast<float>(x.number), static_cast<float>(y.number));
                     add_path_point(p);
+                    add_scene_path_segment('M', {p});
                     path_current = p;
                     path_subpath_start = p;
                     path_has_current = true;
@@ -1251,6 +1841,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 if (x.type == PdfToken::Type::Number && y.type == PdfToken::Type::Number) {
                     Vec2 p = apply_matrix_to_point(ctm, static_cast<float>(x.number), static_cast<float>(y.number));
                     add_path_point(p);
+                    add_scene_path_segment('L', {p});
                     path_current = p;
                     path_has_current = true;
                 }
@@ -1266,10 +1857,13 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 if (x1.type == PdfToken::Type::Number && y1.type == PdfToken::Type::Number &&
                     x2.type == PdfToken::Type::Number && y2.type == PdfToken::Type::Number &&
                     x3.type == PdfToken::Type::Number && y3.type == PdfToken::Type::Number) {
-                    add_path_point(apply_matrix_to_point(ctm, static_cast<float>(x1.number), static_cast<float>(y1.number)));
-                    add_path_point(apply_matrix_to_point(ctm, static_cast<float>(x2.number), static_cast<float>(y2.number)));
+                    Vec2 p1 = apply_matrix_to_point(ctm, static_cast<float>(x1.number), static_cast<float>(y1.number));
+                    Vec2 p2 = apply_matrix_to_point(ctm, static_cast<float>(x2.number), static_cast<float>(y2.number));
                     Vec2 p3 = apply_matrix_to_point(ctm, static_cast<float>(x3.number), static_cast<float>(y3.number));
+                    add_path_point(p1);
+                    add_path_point(p2);
                     add_path_point(p3);
+                    add_scene_path_segment('C', {p1, p2, p3});
                     path_current = p3;
                     path_has_current = true;
                 }
@@ -1282,11 +1876,20 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 const PdfToken& y3 = operands[operands.size() - 1];
                 if (x2.type == PdfToken::Type::Number && y2.type == PdfToken::Type::Number &&
                     x3.type == PdfToken::Type::Number && y3.type == PdfToken::Type::Number) {
-                    add_path_point(apply_matrix_to_point(ctm, static_cast<float>(x2.number), static_cast<float>(y2.number)));
-                    Vec2 p3 = apply_matrix_to_point(ctm, static_cast<float>(x3.number), static_cast<float>(y3.number));
-                    add_path_point(p3);
-                    path_current = p3;
-                    path_has_current = true;
+                    if (!path_has_current) {
+                        extractor.add_scene_operator_diagnostic(
+                            "invalid_path_state", "v",
+                            "The v path operator requires a current point established by a preceding path operator.",
+                            operator_offset);
+                    } else {
+                        const Vec2 p1 = path_current;
+                        Vec2 p2 = apply_matrix_to_point(ctm, static_cast<float>(x2.number), static_cast<float>(y2.number));
+                        Vec2 p3 = apply_matrix_to_point(ctm, static_cast<float>(x3.number), static_cast<float>(y3.number));
+                        add_path_point(p2);
+                        add_path_point(p3);
+                        add_scene_path_segment('C', {p1, p2, p3});
+                        path_current = p3;
+                    }
                 }
             }
         } else if (op == "y") {
@@ -1297,9 +1900,11 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 const PdfToken& y3 = operands[operands.size() - 1];
                 if (x1.type == PdfToken::Type::Number && y1.type == PdfToken::Type::Number &&
                     x3.type == PdfToken::Type::Number && y3.type == PdfToken::Type::Number) {
-                    add_path_point(apply_matrix_to_point(ctm, static_cast<float>(x1.number), static_cast<float>(y1.number)));
+                    Vec2 p1 = apply_matrix_to_point(ctm, static_cast<float>(x1.number), static_cast<float>(y1.number));
                     Vec2 p3 = apply_matrix_to_point(ctm, static_cast<float>(x3.number), static_cast<float>(y3.number));
+                    add_path_point(p1);
                     add_path_point(p3);
+                    add_scene_path_segment('C', {p1, p3, p3});
                     path_current = p3;
                     path_has_current = true;
                 }
@@ -1307,6 +1912,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         } else if (op == "h") {
             if (path_has_current) {
                 add_path_point(path_subpath_start);
+                add_scene_path_segment('Z', {});
                 path_current = path_subpath_start;
             }
         } else if (op == "re") {
@@ -1330,6 +1936,11 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                     add_path_point(p1);
                     add_path_point(p2);
                     add_path_point(p3);
+                    add_scene_path_segment('M', {p0});
+                    add_scene_path_segment('L', {p1});
+                    add_scene_path_segment('L', {p2});
+                    add_scene_path_segment('L', {p3});
+                    add_scene_path_segment('Z', {});
                     path_current = p0;
                     path_subpath_start = p0;
                     path_has_current = true;
@@ -1337,19 +1948,57 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             }
         } else if (op == "W" || op == "W*") {
             pending_clip = true;
+            pending_clip_even_odd = op == "W*";
         } else if (op == "S" || op == "s" || op == "f" || op == "F" || op == "f*" ||
                    op == "B" || op == "B*" || op == "b" || op == "b*" || op == "n") {
+            const bool do_stroke = op == "S" || op == "s" || op == "B" || op == "B*" || op == "b" || op == "b*";
+            const bool do_fill = op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b" || op == "b*";
+            if (path_has_bbox && do_fill && current_fill_space.kind == WinColorSpaceKind::Pattern) {
+                extractor.add_scene_operator_diagnostic(
+                    "pattern_fill_source_only", op,
+                    "Pattern fill is preserved as source metadata; pattern cells are not expanded into rendered scene paths.",
+                    operator_offset);
+            }
+            if (path_has_bbox && do_stroke && current_stroke_space.kind == WinColorSpaceKind::Pattern) {
+                extractor.add_scene_operator_diagnostic(
+                    "pattern_stroke_source_only", op,
+                    "Pattern stroke is preserved as source metadata; pattern cells are not expanded into rendered scene paths.",
+                    operator_offset);
+            }
+            if (path_has_bbox && (do_stroke || do_fill)) {
+                // PDF's close-and-paint operators implicitly close each open
+                // subpath. Preserve that closure in the scene path as well.
+                if ((op == "s" || op == "b" || op == "b*") && path_has_current &&
+                    (path_current.x != path_subpath_start.x || path_current.y != path_subpath_start.y)) {
+                    add_scene_path_segment('Z', {});
+                }
+                if (current_fill_space.kind != WinColorSpaceKind::Pattern) {
+                    capture_pattern_paint(current_fill_space, {}, true);
+                }
+                if (current_stroke_space.kind != WinColorSpaceKind::Pattern) {
+                    capture_pattern_paint(current_stroke_space, {}, false);
+                }
+                extractor.set_source_content_obj_id(current_source_content_obj_id);
+                extractor.add_scene_path(path_bbox, scene_path, op, do_fill, do_stroke,
+                                         op == "f*" || op == "B*" || op == "b*",
+                                         current_fill_color, current_stroke_color,
+                                         current_line_width, true, clip_has_box, current_clip_box,
+                                         current_clip_paths, current_scene_state, ctm);
+            }
             consume_current_path();
         } else if (op == "Do") {
             if (!operands.empty() && operands.back().type == PdfToken::Type::Name) {
                 const std::string& xobj_name = operands.back().name;
+                bool handled_as_xobject = false;
                 
                 // 1. Try to find it in image_xobject_map
                 bool handled_as_image = false;
                 if (image_xobject_map) {
-                    auto iit = image_xobject_map->find(xobj_name);
+                    const auto iit = image_xobject_map->find(
+                        image_xobject_prefix.empty() ? xobj_name : image_xobject_prefix + xobj_name);
                     if (iit != image_xobject_map->end()) {
                         handled_as_image = true;
+                        handled_as_xobject = true;
                         
                         // Extract image bounds from CTM
                         // The image is mapped to the unit square [0,0] to [1,1] before CTM
@@ -1365,6 +2014,10 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                         
                         Rect bbox = {min_x, min_y, max_x, max_y};
                         
+                        extractor.set_source_content_obj_id(current_source_content_obj_id);
+                        extractor.add_scene_image(xobj_name, iit->second, bbox, ctm,
+                                                  clip_has_box, current_clip_box,
+                                                  current_clip_paths, current_scene_state);
                         extractor.add_image(bbox, iit->second);
                     }
                 }
@@ -1373,8 +2026,53 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 if (!handled_as_image && form_xobject_map) {
                     auto fit = form_xobject_map->find(xobj_name);
                     if (fit != form_xobject_map->end() && fit->second.stream_ptr && !fit->second.stream_ptr->empty()) {
+                        handled_as_xobject = true;
                         float form_ctm[6];
                         matrix_multiply(fit->second.matrix.data(), ctm, form_ctm);
+                        std::vector<WinSceneClipPath> form_clip_paths = current_clip_paths;
+                        bool form_has_clip_box = clip_has_box;
+                        Rect form_clip_box = current_clip_box;
+                        if (fit->second.has_bbox) {
+                            const auto& b = fit->second.bbox;
+                            const Vec2 p0 = apply_matrix_to_point(form_ctm, b[0], b[1]);
+                            const Vec2 p1 = apply_matrix_to_point(form_ctm, b[2], b[1]);
+                            const Vec2 p2 = apply_matrix_to_point(form_ctm, b[2], b[3]);
+                            const Vec2 p3 = apply_matrix_to_point(form_ctm, b[0], b[3]);
+                            WinSceneClipPath form_bbox_clip;
+                            form_bbox_clip.path = {
+                                {'M', {p0}}, {'L', {p1}}, {'L', {p2}}, {'L', {p3}}, {'Z', {}}
+                            };
+                            form_clip_paths.push_back(std::move(form_bbox_clip));
+                            const float bx0 = std::min({p0.x, p1.x, p2.x, p3.x});
+                            const float by0 = std::min({p0.y, p1.y, p2.y, p3.y});
+                            const float bx1 = std::max({p0.x, p1.x, p2.x, p3.x});
+                            const float by1 = std::max({p0.y, p1.y, p2.y, p3.y});
+                            if (!form_has_clip_box) {
+                                form_clip_box = {bx0, by0, bx1, by1};
+                                form_has_clip_box = true;
+                            } else {
+                                form_clip_box.x0 = std::max(form_clip_box.x0, bx0);
+                                form_clip_box.y0 = std::max(form_clip_box.y0, by0);
+                                form_clip_box.x1 = std::min(form_clip_box.x1, bx1);
+                                form_clip_box.y1 = std::min(form_clip_box.y1, by1);
+                            }
+                        }
+                        WinSceneGraphicsState form_scene_state = current_scene_state;
+                        if (fit->second.is_transparency_group) {
+                            form_scene_state.transparency_group_obj_id = fit->second.obj_id;
+                            form_scene_state.transparency_group_color_space = fit->second.transparency_group_color_space;
+                            form_scene_state.transparency_group_dictionary = fit->second.transparency_group_dictionary;
+                            form_scene_state.transparency_group_isolated = fit->second.transparency_group_isolated;
+                            form_scene_state.transparency_group_knockout = fit->second.transparency_group_knockout;
+                            form_scene_state.has_transparency_group = true;
+                        }
+                        const std::string child_image_xobject_prefix =
+                            fit->second.inherit_image_xobject_prefix
+                                ? image_xobject_prefix
+                                : image_xobject_prefix + xobj_name + "_";
+                        const auto child_form_xobject_map = fit->second.children
+                            ? std::shared_ptr<const WinFormXObjectMap>(fit->second.children)
+                            : form_xobject_map;
                         WinPdfInterpreter::run(*(fit->second.stream_ptr),
                                                extractor,
                                                fit->second.font_unicode_map,
@@ -1385,19 +2083,38 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                                                fit->second.font_vertical_metrics_map,
                                                fit->second.font_w2_map,
                                                fit->second.color_space_map,
-                                               fit->second.children,
+                                               child_form_xobject_map,
                                                image_xobject_map,
                                                form_ctm,
                                                recursion_depth + 1,
                                                page_mediabox,
-                                               clip_has_box ? &current_clip_box : nullptr,
+                                               form_has_clip_box ? &form_clip_box : nullptr,
                                                &current_fill_color,
                                                &current_stroke_color,
                                                &current_fill_space,
                                                &current_stroke_space,
-                                               &text_render_mode);
+                                               &text_render_mode,
+                                               &current_line_width,
+                                               &fit->second.ext_gstate_map,
+                                               &form_scene_state,
+                                               &form_clip_paths,
+                                               fit->second.obj_id,
+                                               &fit->second.shading_map,
+                                               &fit->second.pattern_map,
+                                               &fit->second.type3_charproc_map,
+                                               child_image_xobject_prefix);
                     }
                 }
+                if (!handled_as_xobject) {
+                    extractor.add_scene_operator_diagnostic(
+                        "unresolved_xobject", "Do",
+                        "The XObject resource was not found or its stream could not be interpreted.",
+                        operator_offset, xobj_name);
+                }
+            } else {
+                extractor.add_scene_operator_diagnostic(
+                    "malformed_operator_operands", "Do",
+                    "Do requires a named XObject resource operand.", operator_offset);
             }
         } else if (op == "BDC") {
             ActualTextState* active = active_actualtext();
@@ -1407,9 +2124,12 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
 
             ActualTextState state;
             state.text = decode_actualtext_from_operands(operands);
+            begin_marked_content(operands, state);
             actual_text_stack.push_back(std::move(state));
         } else if (op == "BMC") {
-            actual_text_stack.push_back(ActualTextState{});
+            ActualTextState state;
+            begin_marked_content(operands, state);
+            actual_text_stack.push_back(std::move(state));
         } else if (op == "DP") {
             ActualTextState* active = active_actualtext();
             if (active != nullptr && !active->text.empty()) {
@@ -1426,6 +2146,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             if (!actual_text_stack.empty()) {
                 ActualTextState state = std::move(actual_text_stack.back());
                 actual_text_stack.pop_back();
+                end_marked_content(state);
 
                 if (!state.text.empty()) {
                     flush_remaining_actualtext(state.text, 0.0f);
@@ -1438,6 +2159,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 const PdfToken& font = operands[operands.size() - 2];
                 const PdfToken& size = operands[operands.size() - 1];
                 if (font.type == PdfToken::Type::Name && size.type == PdfToken::Type::Number) {
+                    st.font_resource = font.name;
                     st.font_name = font.name;
                     st.font_size = static_cast<float>(size.number);
                     active_font_map  = nullptr;
@@ -1561,28 +2283,142 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 if (mode < 0) mode = 0;
                 if (mode > 7) mode = 7;
                 text_render_mode = mode;
+                if (mode >= 4) {
+                    extractor.add_scene_operator_diagnostic(
+                        "text_clip_outline_source_only", "Tr",
+                        "Text clipping render mode is preserved on glyph records, but glyph outline paths are not added to the page clip stack.",
+                        operator_offset);
+                }
+            }
+        } else if (op == "w") {
+            if (!operands.empty() && operands.back().type == PdfToken::Type::Number) {
+                const float width = static_cast<float>(operands.back().number);
+                if (std::isfinite(width) && width >= 0.0f) {
+                    current_line_width = width;
+                    current_scene_state.line_width = width;
+                }
+            }
+        } else if (op == "J" || op == "j") {
+            if (!operands.empty() && operands.back().type == PdfToken::Type::Number) {
+                const int value = static_cast<int>(std::lround(operands.back().number));
+                if (value >= 0 && value <= 2) {
+                    if (op == "J") current_scene_state.line_cap = value;
+                    else current_scene_state.line_join = value;
+                }
+            }
+        } else if (op == "M") {
+            if (!operands.empty() && operands.back().type == PdfToken::Type::Number) {
+                const float value = static_cast<float>(operands.back().number);
+                if (std::isfinite(value) && value >= 1.0f) current_scene_state.miter_limit = value;
+            }
+        } else if (op == "ri") {
+            if (!operands.empty() && operands.back().type == PdfToken::Type::Name) {
+                const std::string& intent = operands.back().name;
+                if (intent == "AbsoluteColorimetric" || intent == "RelativeColorimetric" ||
+                    intent == "Saturation" || intent == "Perceptual") {
+                    current_scene_state.rendering_intent = intent;
+                }
+            }
+        } else if (op == "i") {
+            if (!operands.empty() && operands.back().type == PdfToken::Type::Number &&
+                std::isfinite(operands.back().number)) {
+                current_scene_state.flatness_tolerance = std::clamp(
+                    static_cast<float>(operands.back().number), 0.0f, 100.0f);
+            }
+        } else if (op == "d") {
+            if (operands.size() >= 2 && operands[operands.size() - 2].type == PdfToken::Type::Array &&
+                operands.back().type == PdfToken::Type::Number) {
+                std::vector<float> dashes;
+                bool valid = true;
+                for (const auto& value : operands[operands.size() - 2].items) {
+                    if (value.type != PdfToken::Type::Number || !std::isfinite(value.number) || value.number < 0.0) {
+                        valid = false;
+                        break;
+                    }
+                    dashes.push_back(static_cast<float>(value.number));
+                }
+                const float phase = static_cast<float>(operands.back().number);
+                if (valid && std::isfinite(phase)) {
+                    current_scene_state.dashes = std::move(dashes);
+                    current_scene_state.dash_phase = phase;
+                }
+            }
+        } else if (op == "gs") {
+            if (ext_gstate_map != nullptr && !operands.empty() && operands.back().type == PdfToken::Type::Name) {
+                const auto found = ext_gstate_map->find(operands.back().name);
+                if (found != ext_gstate_map->end()) {
+                    const auto& state = found->second;
+                    if (state.has_fill_alpha) current_scene_state.fill_alpha = state.fill_alpha;
+                    if (state.has_stroke_alpha) current_scene_state.stroke_alpha = state.stroke_alpha;
+                    if (state.has_alpha_is_shape) current_scene_state.alpha_is_shape = state.alpha_is_shape;
+                    if (state.has_text_knockout) current_scene_state.text_knockout = state.text_knockout;
+                    if (state.has_blend_mode) {
+                        current_scene_state.blend_mode = state.blend_mode;
+                        current_scene_state.blend_mode_raw = state.blend_mode_raw;
+                    }
+                    if (state.has_soft_mask) {
+                        current_scene_state.soft_mask_mode = state.soft_mask_mode;
+                        current_scene_state.soft_mask_obj_id = state.soft_mask_obj_id;
+                        current_scene_state.soft_mask_dictionary = state.soft_mask_dictionary;
+                        current_scene_state.soft_mask_transfer_obj_id = state.soft_mask_transfer_obj_id;
+                        current_scene_state.soft_mask_background = state.soft_mask_background;
+                    }
+                    if (state.has_overprint_fill) current_scene_state.overprint_fill = state.overprint_fill;
+                    if (state.has_overprint_stroke) current_scene_state.overprint_stroke = state.overprint_stroke;
+                    if (state.has_overprint_mode) current_scene_state.overprint_mode = state.overprint_mode;
+                    if (state.has_overprint_fill) current_scene_state.has_overprint_fill = true;
+                    if (state.has_overprint_stroke) current_scene_state.has_overprint_stroke = true;
+                    if (state.has_overprint_mode) current_scene_state.has_overprint_mode = true;
+                    if (state.has_rendering_intent) current_scene_state.rendering_intent = state.rendering_intent;
+                    if (state.has_flatness_tolerance) current_scene_state.flatness_tolerance = state.flatness_tolerance;
+                    if (state.has_line_cap) current_scene_state.line_cap = state.line_cap;
+                    if (state.has_line_join) current_scene_state.line_join = state.line_join;
+                    if (state.has_miter_limit) current_scene_state.miter_limit = state.miter_limit;
+                    if (state.has_line_width) {
+                        current_line_width = state.line_width;
+                        current_scene_state.line_width = state.line_width;
+                    }
+                    if (state.has_dash_pattern) {
+                        current_scene_state.dashes = state.dashes;
+                        current_scene_state.dash_phase = state.dash_phase;
+                    }
+                }
             }
         } else if (op == "cs") {
             if (!operands.empty() && operands.back().type == PdfToken::Type::Name) {
                 current_fill_space = resolve_named_color_space(operands.back().name, current_fill_space);
+                current_scene_state.fill_color_space = operands.back().name;
+                current_scene_state.fill_color_components.clear();
+                capture_pattern_paint(current_fill_space, {}, true);
             }
         } else if (op == "CS") {
             if (!operands.empty() && operands.back().type == PdfToken::Type::Name) {
                 current_stroke_space = resolve_named_color_space(operands.back().name, current_stroke_space);
+                current_scene_state.stroke_color_space = operands.back().name;
+                current_scene_state.stroke_color_components.clear();
+                capture_pattern_paint(current_stroke_space, {}, false);
             }
         } else if (op == "sc" || op == "scn") {
             apply_color_operands(current_fill_space, operands, current_fill_color);
+            capture_color_components(current_fill_space, operands, true);
+            capture_pattern_paint(current_fill_space, operands, true);
         } else if (op == "SC" || op == "SCN") {
             apply_color_operands(current_stroke_space, operands, current_stroke_color);
+            capture_color_components(current_stroke_space, operands, false);
+            capture_pattern_paint(current_stroke_space, operands, false);
         } else if (op == "g") {
             if (!operands.empty() && operands.back().type == PdfToken::Type::Number) {
                 current_fill_color = rgb_from_gray(static_cast<float>(operands.back().number));
                 current_fill_space = make_colorspace_def(WinColorSpaceKind::DeviceGray, 1);
+                current_scene_state.fill_color_space = "DeviceGray";
+                current_scene_state.fill_color_components = {static_cast<float>(operands.back().number)};
             }
         } else if (op == "G") {
             if (!operands.empty() && operands.back().type == PdfToken::Type::Number) {
                 current_stroke_color = rgb_from_gray(static_cast<float>(operands.back().number));
                 current_stroke_space = make_colorspace_def(WinColorSpaceKind::DeviceGray, 1);
+                current_scene_state.stroke_color_space = "DeviceGray";
+                current_scene_state.stroke_color_components = {static_cast<float>(operands.back().number)};
             }
         } else if (op == "rg") {
             if (operands.size() >= 3) {
@@ -1594,6 +2430,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                                          (to_u8(static_cast<float>(g.number)) << 8) |
                                          to_u8(static_cast<float>(b.number));
                     current_fill_space = make_colorspace_def(WinColorSpaceKind::DeviceRGB, 3);
+                    current_scene_state.fill_color_space = "DeviceRGB";
+                    current_scene_state.fill_color_components = {static_cast<float>(r.number), static_cast<float>(g.number), static_cast<float>(b.number)};
                 }
             }
         } else if (op == "RG") {
@@ -1606,6 +2444,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                                            (to_u8(static_cast<float>(g.number)) << 8) |
                                            to_u8(static_cast<float>(b.number));
                     current_stroke_space = make_colorspace_def(WinColorSpaceKind::DeviceRGB, 3);
+                    current_scene_state.stroke_color_space = "DeviceRGB";
+                    current_scene_state.stroke_color_components = {static_cast<float>(r.number), static_cast<float>(g.number), static_cast<float>(b.number)};
                 }
             }
         } else if (op == "k") {
@@ -1621,6 +2461,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                         static_cast<float>(y.number),
                         static_cast<float>(k.number));
                     current_fill_space = make_colorspace_def(WinColorSpaceKind::DeviceCMYK, 4);
+                    current_scene_state.fill_color_space = "DeviceCMYK";
+                    current_scene_state.fill_color_components = {static_cast<float>(c.number), static_cast<float>(m.number), static_cast<float>(y.number), static_cast<float>(k.number)};
                 }
             }
         } else if (op == "K") {
@@ -1636,7 +2478,40 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                         static_cast<float>(y.number),
                         static_cast<float>(k.number));
                     current_stroke_space = make_colorspace_def(WinColorSpaceKind::DeviceCMYK, 4);
+                    current_scene_state.stroke_color_space = "DeviceCMYK";
+                    current_scene_state.stroke_color_components = {static_cast<float>(c.number), static_cast<float>(m.number), static_cast<float>(y.number), static_cast<float>(k.number)};
                 }
+            }
+        } else if (op == "sh") {
+            if (!operands.empty() && operands.back().type == PdfToken::Type::Name) {
+                const std::string& name = operands.back().name;
+                const WinPagePaintResource* resource = nullptr;
+                if (shading_map != nullptr) {
+                    const auto found = shading_map->find(name);
+                    if (found != shading_map->end()) resource = &found->second;
+                }
+                const Rect bounds = clip_has_box ? current_clip_box :
+                    (page_mediabox != nullptr ? *page_mediabox : Rect{0, 0, 0, 0});
+                std::vector<uint8_t> raw_stream;
+                if (resource != nullptr && resource->stream) raw_stream = *resource->stream;
+                extractor.set_source_content_obj_id(current_source_content_obj_id);
+                extractor.add_scene_resource("shading", name,
+                    resource != nullptr ? resource->obj_id : -1,
+                    bounds, ctm, clip_has_box, current_clip_box,
+                    current_clip_paths, current_scene_state,
+                    resource != nullptr ? resource->dictionary : std::string(),
+                    std::move(raw_stream));
+                extractor.add_scene_operator_diagnostic(
+                    resource != nullptr ? "shading_source_only" : "unresolved_shading",
+                    "sh",
+                    resource != nullptr
+                        ? "Shading resource metadata is preserved; its color function is not rasterized into scene primitives."
+                        : "The named Shading resource could not be resolved.",
+                    operator_offset, name);
+            } else {
+                extractor.add_scene_operator_diagnostic(
+                    "malformed_operator_operands", "sh",
+                    "sh requires a named Shading resource operand.", operator_offset);
             }
         } else if (op == "Tm") {
             if (operands.size() >= 6) {
@@ -1686,6 +2561,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             if (item.type == PdfToken::Type::String) {
                 emit_text(item.bytes);
             } else if (item.type == PdfToken::Type::Number) {
+                        pending_tj_adjustments.push_back(static_cast<float>(item.number));
                 float tadj = static_cast<float>(-item.number * st.font_size * 0.001);
                 if (st.wmode == 0) {
                     const float tx = tadj * (st.h_scale / 100.0f);
@@ -1717,6 +2593,11 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                     }
                 }
             }
+        } else {
+            extractor.add_scene_operator_diagnostic(
+                "unhandled_operator", op,
+                "No get_page_scene handler is registered for this content-stream operator.",
+                operator_offset);
         }
 
         operands.clear();
@@ -1728,5 +2609,6 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         if (!state.text.empty()) {
             flush_remaining_actualtext(state.text, 0.0f);
         }
+        end_marked_content(state);
     }
 }

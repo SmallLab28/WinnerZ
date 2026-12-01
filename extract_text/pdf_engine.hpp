@@ -83,6 +83,11 @@ struct WinColorSpaceDef {
     WinColorSpaceKind alt_kind = WinColorSpaceKind::Unknown;
     int alt_component_count = 0;
     int component_count = 0;
+    // Indexed color spaces retain the complete base space and lookup table so
+    // the interpreter can resolve the index to actual base-space components.
+    int indexed_high_value = -1;
+    std::vector<uint8_t> indexed_lookup;
+    std::shared_ptr<const WinColorSpaceDef> indexed_base_space;
     bool has_tint_transform = false;
     int tint_function_type = -1;
     int tint_input_count = 0;
@@ -103,6 +108,9 @@ struct WinColorSpaceDef {
 
     // Optional ICCBased RGB profile data (matrix/TRC) for accurate conversion.
     bool has_icc_rgb_profile = false;
+    int icc_profile_obj_id = -1;
+    std::vector<uint8_t> icc_profile_data;
+    bool icc_profile_decoded = false;
     std::array<float, 9> icc_rgb_to_xyz = {1.0f, 0.0f, 0.0f,
                                            0.0f, 1.0f, 0.0f,
                                            0.0f, 0.0f, 1.0f};
@@ -112,21 +120,91 @@ struct WinColorSpaceDef {
 };
 
 using WinColorSpaceMap = std::unordered_map<std::string, WinColorSpaceDef>;
+using WinExtGStateMap = std::unordered_map<std::string, WinSceneGraphicsState>;
 
-struct WinImageXObject {
+struct WinPagePaintResource {
+    int obj_id = -1;
+    std::string dictionary;
+    std::shared_ptr<const std::vector<uint8_t>> stream;
+};
+using WinPagePaintResourceMap = std::unordered_map<std::string, WinPagePaintResource>;
+
+struct WinOutputIntent {
+    int object_id = -1;
+    std::string subtype;
+    std::string output_condition;
+    std::string output_condition_identifier;
+    std::string registry_name;
+    std::string info;
+    std::string raw_dictionary;
+    int destination_profile_object_id = -1;
+    std::string destination_profile_dictionary;
+    std::vector<uint8_t> destination_profile_data;
+    bool destination_profile_decoded = false;
+};
+
+struct WinImageMaskXObject {
     int obj_id = -1;
     int width = 0;
     int height = 0;
-    int bits_per_component = 8;
+    int bits_per_component = 0;
+    bool image_mask = false;
+    bool interpolate = false;
+    bool stream_decoded = false;
     std::string color_space;
     std::string filter;
     std::vector<float> decode;
+    std::vector<float> matte;
+    std::shared_ptr<const std::vector<uint8_t>> stream_ptr;
+};
+
+struct WinImageXObject {
+    int obj_id = -1;
+    int smask_obj_id = -1;
+    int mask_obj_id = -1;
+    int width = 0;
+    int height = 0;
+    int bits_per_component = 8;
+    int smask_in_data = 0;
+    bool image_mask = false;
+    bool interpolate = false;
+    std::string color_space;
+    std::string filter;
+    std::vector<float> decode;
+    // /Mask color-key ranges, when /Mask is an array rather than an image ref.
+    std::vector<float> mask_color_key;
+    bool stream_decoded = false;
+    WinImageMaskXObject mask_image;
+    WinImageMaskXObject soft_mask_image;
     std::shared_ptr<const std::vector<uint8_t>> stream_ptr;
     std::shared_ptr<const std::vector<uint8_t>> smask_ptr;
     std::vector<uint8_t> indexed_palette;
 };
 
 using WinImageXObjectMap = std::unordered_map<std::string, WinImageXObject>;
+
+// A Type 3 glyph is executable PDF graphics content (CharProc), not a font
+// outline. Keep the decoded program and font-space metrics available to the
+// interpreter so glyphs can contribute their actual vector scene operations.
+struct WinType3CharProc {
+    int font_object_id = -1;
+    int charproc_object_id = -1;
+    int pdf_char_code = -1;
+    std::vector<int> pdf_char_codes;
+    std::string glyph_name;
+    std::vector<int> unicode;
+    float width = 0.0f;
+    std::array<float, 4> font_bbox = {0, 0, 0, 0};
+    std::array<float, 6> font_matrix = {0.001f, 0, 0, 0.001f, 0, 0};
+    bool has_font_bbox = false;
+    bool has_width = false;
+    bool has_charproc = false;
+    bool decoded = false;
+    std::string charproc_dictionary;
+    std::vector<uint8_t> decoded_program;
+};
+
+using WinType3CharProcMap = std::unordered_map<std::string, std::unordered_map<int, WinType3CharProc>>;
 
 struct WinFormXObject {
     std::shared_ptr<const std::vector<uint8_t>> stream_ptr;
@@ -138,10 +216,22 @@ struct WinFormXObject {
     WinFontVerticalMetricsMap font_vertical_metrics_map;
     WinFontW2Map font_w2_map;
     WinColorSpaceMap color_space_map;
+    WinExtGStateMap ext_gstate_map;
+    WinPagePaintResourceMap shading_map;
+    WinPagePaintResourceMap pattern_map;
+    WinType3CharProcMap type3_charproc_map;
     std::array<float, 6> matrix = {1, 0, 0, 1, 0, 0};
+    // True when this Form uses its caller's image-resource scope. In that case
+    // scene extraction must keep the caller's image lookup prefix unchanged.
+    bool inherit_image_xobject_prefix = false;
     bool has_bbox = false;
     std::array<float, 4> bbox = {0, 0, 0, 0};
     int obj_id = -1;
+    bool is_transparency_group = false;
+    std::string transparency_group_color_space;
+    bool transparency_group_isolated = false;
+    bool transparency_group_knockout = false;
+    std::string transparency_group_dictionary;
     std::shared_ptr<std::unordered_map<std::string, WinFormXObject>> children;
 };
 
@@ -161,6 +251,81 @@ struct WinPageGeometry {
     Rect mediabox = {0, 0, 595, 842};
     Rect cropbox = {0, 0, 595, 842};
     int rotate = 0;
+    float user_unit = 1.0f;
+};
+
+// One annotation appearance stream (normal, rollover, or down).
+struct WinPageAnnotationAppearance {
+    std::string mode;
+    std::string state_name;
+    int object_id = -1;
+    std::string resource_name;
+    std::string raw_dictionary;
+    std::string resources_dictionary;
+    std::vector<uint8_t> decoded_stream;
+    std::array<float, 4> bbox = {0, 0, 0, 0};
+    std::array<float, 6> matrix = {1, 0, 0, 1, 0, 0};
+    bool present = false;
+    bool has_bbox = false;
+    bool has_matrix = false;
+    bool stream_decoded = false;
+    bool state_unresolved = false;
+};
+
+// Page annotation metadata needed by a converter to place link/form/comment
+// objects. Each available appearance mode can be selected for scene extraction.
+struct WinPageAnnotation {
+    int object_id = -1;
+    std::array<WinPageAnnotationAppearance, 3> appearances;
+    std::string subtype;
+    std::string raw_dictionary;
+    std::string contents_raw;
+    Rect rect = {0, 0, 0, 0};
+    bool has_rect = false;
+    int flags = 0;
+    int struct_parent_key = -1;
+    int structure_object_id = -1;
+    int structure_parent_object_id = -1;
+    int structure_reading_order = -1;
+    std::string structure_role;
+    std::vector<std::string> structure_path;
+    std::string actual_text;
+};
+
+struct WinPageStructureMark {
+    int mcid = -1;
+    int structure_object_id = -1;
+    int parent_structure_object_id = -1;
+    int page_object_id = -1;
+    std::string role;
+    std::string alt_raw;
+    std::string title_raw;
+    int content_stream_obj_id = -1;
+    int annotation_obj_id = -1;
+    int reading_order = -1;
+    bool is_object_reference = false;
+    std::string actual_text;
+    std::string mapping_source;
+    std::vector<std::string> structure_path;
+};
+
+struct WinGlyphMetric {
+    uint32_t glyph_id = 0;
+    bool available = false;
+    bool from_embedded_font = false;
+    int units_per_em = 0;
+    float advance_x = 0.0f;
+    float advance_y = 0.0f;
+    Rect bbox = {0, 0, 0, 0}; // font design units, y axis points upward
+    std::vector<int> unicode; // Unicode values in the embedded/system font cmap
+    bool has_outline = false;
+    std::vector<WinScenePathSegment> outline; // M/L/C/Z in font design units, y axis points upward
+};
+
+struct WinGlyphIdentity {
+    int cid = -1;
+    int gid = -1;
+    bool composite_font = false;
 };
 
 class WinPdfDocument {
@@ -169,6 +334,7 @@ public:
     static std::shared_ptr<WinPdfDocument> open_from_memory(const std::vector<uint8_t>& data);
     int count_pages() const;
     std::vector<uint8_t> get_page_content(int page_idx);
+    std::vector<uint8_t> get_page_content_with_sources(int page_idx);
     bool is_encrypted() const { return encrypted_; }
     WinFontUnicodeMap get_page_font_unicode_map(int page_idx);
     WinFontWidthMap   get_page_font_width_map(int page_idx);
@@ -178,9 +344,19 @@ public:
     WinFontVerticalMetricsMap get_page_font_vertical_metrics_map(int page_idx);
     WinFontW2Map get_page_font_w2_map(int page_idx);
     WinColorSpaceMap get_page_color_space_map(int page_idx);
+    WinExtGStateMap get_page_ext_gstate_map(int page_idx);
+    WinPagePaintResourceMap get_page_shading_map(int page_idx);
+    WinPagePaintResourceMap get_page_pattern_map(int page_idx);
+    std::vector<WinPageAnnotation> get_page_annotations(int page_idx);
     std::shared_ptr<const WinFormXObjectMap> get_page_form_xobject_map(int page_idx);
     std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx);
     WinPageGeometry   get_page_geometry(int page_idx);
+    std::vector<WinOutputIntent> get_document_output_intents();
+    bool has_structure_tree();
+    int get_page_struct_parents_key(int page_idx);
+    std::vector<WinPageStructureMark> get_page_structure_marks(int page_idx);
+    std::vector<WinType3CharProc> get_type3_charprocs(int font_obj_id);
+    WinType3CharProcMap get_page_type3_charprocs_map(int page_idx);
     // Save a new PDF by replacing a page's /Contents with a new decoded stream.
     // The output is written as an incremental update to preserve original objects.
     bool save_page_content_incremental(int page_idx,
@@ -209,6 +385,9 @@ public:
     std::shared_ptr<const std::unordered_map<int, WinUnicodeSequence>> get_font_unicode_map_by_id(int font_obj_id);
     
     std::vector<uint8_t> get_embedded_font_stream(int font_obj_id);
+    std::vector<WinGlyphMetric> get_glyph_metrics(
+        int font_obj_id, const std::vector<uint32_t>& glyph_ids);
+    WinGlyphIdentity resolve_glyph_identity(int font_obj_id, int pdf_char_code);
     
     struct CidToGidMapData {
         bool has_map = false;
@@ -263,6 +442,9 @@ private:
     std::unordered_map<int, std::shared_ptr<const std::vector<uint8_t>>> cached_decoded_streams;
     std::unordered_map<int, std::shared_ptr<const WinFormXObjectMap>> cached_page_xobject_maps;
     std::unordered_map<std::string, std::shared_ptr<const WinFormXObjectMap>> cached_resource_xobject_maps;
+    std::unordered_map<int, WinExtGStateMap> cached_page_ext_gstate_maps;
+    std::unordered_map<int, WinPagePaintResourceMap> cached_page_shading_maps;
+    std::unordered_map<int, WinPagePaintResourceMap> cached_page_pattern_maps;
     
     std::unordered_map<int, std::shared_ptr<const WinImageXObjectMap>> cached_page_image_xobject_maps;
     std::unordered_map<std::string, std::shared_ptr<const WinImageXObjectMap>> cached_resource_image_xobject_maps;
@@ -271,6 +453,10 @@ private:
     std::recursive_mutex objstm_mutex;
 
     void parse_xref();
+    std::vector<uint8_t> get_page_content_impl(int page_idx, bool include_source_markers);
+    WinExtGStateMap parse_ext_gstate_map_from_resources(const std::string& resources_dict);
+    WinPagePaintResourceMap parse_page_paint_resources(const std::string& resources_dict,
+                                                       const std::string& resource_key);
     void build_objstm_index();
     void load_objstm(int container_id);
     WinPdfObject read_obj_from_offset(int id, size_t offset);
@@ -307,7 +493,16 @@ public:
                    const uint32_t* inherited_stroke_color = nullptr,
                    const WinColorSpaceDef* inherited_fill_space = nullptr,
                    const WinColorSpaceDef* inherited_stroke_space = nullptr,
-                   const int* inherited_text_render_mode = nullptr);
+                   const int* inherited_text_render_mode = nullptr,
+                   const float* inherited_line_width = nullptr,
+                   const WinExtGStateMap* ext_gstate_map = nullptr,
+                   const WinSceneGraphicsState* inherited_scene_state = nullptr,
+                   const std::vector<WinSceneClipPath>* inherited_clip_paths = nullptr,
+                   int inherited_source_content_obj_id = -1,
+                   const WinPagePaintResourceMap* shading_map = nullptr,
+                   const WinPagePaintResourceMap* pattern_map = nullptr,
+                   const WinType3CharProcMap* type3_charproc_map = nullptr,
+                   std::string image_xobject_prefix = {});
 
 private:
     struct State {

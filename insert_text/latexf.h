@@ -212,6 +212,7 @@ static const SymbolEntry SYMBOL_TABLE[] = {
 	{"cdots",      "\xe2\x8b\xaf", SYM_TEXT},
 	{"vdots",      "\xe2\x8b\xae", SYM_TEXT},
 	{"ddots",      "\xe2\x8b\xb1", SYM_TEXT},
+	{"iddots",     "\xe2\x8b\xb0", SYM_TEXT},
 	{"dots",       "\xe2\x80\xa6", SYM_TEXT},
 	
 	/* Sets, logic & calculus */
@@ -427,6 +428,8 @@ typedef struct AstNode {
 	int rows;
 	int cols;
 	char *align_spec;
+	int *horizontal_rules;
+	size_t horizontal_rule_count;
 	double space_em;
 	double space_pt;
 	double rule_em;
@@ -464,6 +467,7 @@ static void node_free(AstNode *n) {
 	if (!n) return;
 	free(n->text);
 	free(n->align_spec);
+	free(n->horizontal_rules);
 	for (size_t i = 0; i < n->child_count; i++) {
 		node_free(n->children[i]);
 	}
@@ -799,6 +803,9 @@ static AstNode *parse_environment(Parser *p) {
 	int *cell_cols = NULL;
 	int total_cells = 0;
 	int cap_cells = 0;
+	int *horizontal_rules = NULL;
+	size_t horizontal_rule_count = 0;
+	size_t horizontal_rule_cap = 0;
 	
 	int cur_row = 0;
 	int cur_col = 0;
@@ -821,6 +828,13 @@ static AstNode *parse_environment(Parser *p) {
 			peek_cmd_is(p, "midrule") || peek_cmd_is(p, "bottomrule")) {
 			p->pos++;
 			char *hl = parse_command_name(p);
+			if (horizontal_rule_count == horizontal_rule_cap) {
+				size_t next_cap = horizontal_rule_cap == 0 ? 4 : horizontal_rule_cap * 2;
+				horizontal_rules = (int *)xrealloc(horizontal_rules, next_cap * sizeof(int));
+				horizontal_rule_cap = next_cap;
+			}
+			/* cur_row is the row after the rule's boundary (0 means top rule). */
+			horizontal_rules[horizontal_rule_count++] = cur_row;
 			free(hl);
 			continue;
 		}
@@ -884,6 +898,8 @@ static AstNode *parse_environment(Parser *p) {
 	mat->rows = row_count;
 	mat->cols = max_cols;
 	mat->text = env_name;
+	mat->horizontal_rules = horizontal_rules;
+	mat->horizontal_rule_count = horizontal_rule_count;
 	if (raw_col_spec) {
 		mat->align_spec = raw_col_spec;
 	} else if (env_name && (strcmp(env_name, "cases") == 0 || strcmp(env_name, "dcases") == 0 ||
@@ -1106,9 +1122,10 @@ static AstNode *parse_group_or_single_ex(Parser *p, StopFlags f) {
 			return mod;
 		}
 		if (strcmp(cmd, "pmod") == 0) {
-			char *raw = parse_braced_raw_string(p);
-			Parser inner = {.src = raw ? raw : "", .pos = 0, .len = raw ? strlen(raw) : 0,
-				.depth = p->depth + 1, .steps = p->steps};
+			StopFlags empty_f = {0};
+			p->depth++;
+			AstNode *argument = parse_group_or_single_ex(p, empty_f);
+			p->depth--;
 			AstNode *body = node_new(NODE_SEQ);
 			AstNode *mod = node_new(NODE_PDF_TEXT);
 			AstNode *space = node_new(NODE_ATOM);
@@ -1116,17 +1133,13 @@ static AstNode *parse_group_or_single_ex(Parser *p, StopFlags f) {
 			mod->text = xstrdup_range("mod", 3);
 			node_add_child(body, mod);
 			node_add_child(body, space);
-			StopFlags empty_flags = {0};
-			node_add_child(body, parse_seq_ex(&inner, empty_flags));
-			p->steps = inner.steps;
-			free(raw);
+			node_add_child(body, argument ? argument : node_new(NODE_SEQ));
 			AstNode *delim = node_new(NODE_DELIM);
 			delim->text = xstrdup_range("(\x1f)", 3);
 			node_add_child(delim, body);
 			free(cmd);
 			return delim;
 		}
-		
 		if (is_ignorable_directive(cmd)) {
 			free(cmd);
 			return node_new(NODE_SEQ);
@@ -1170,16 +1183,19 @@ static AstNode *parse_group_or_single_ex(Parser *p, StopFlags f) {
 			free(cmd);
 			return node_new(NODE_SEQ);
 		}
-		if (strcmp(cmd, "overset") == 0 || strcmp(cmd, "stackrel") == 0) {
+		if (strcmp(cmd, "overset") == 0 || strcmp(cmd, "stackrel") == 0 ||
+			strcmp(cmd, "underset") == 0) {
+			int is_underset = strcmp(cmd, "underset") == 0;
 			StopFlags empty_f = {0};
 			p->depth++;
-			AstNode *over = parse_group_or_single_ex(p, empty_f);
+			AstNode *annotation = parse_group_or_single_ex(p, empty_f);
 			AstNode *base = parse_group_or_single_ex(p, empty_f);
 			p->depth--;
 			AstNode *node = node_new(NODE_OVERS);
+			if (is_underset) node->text = cmd;
+			else free(cmd);
 			node_add_child(node, base ? base : node_new(NODE_SEQ));
-			node_add_child(node, over ? over : node_new(NODE_SEQ));
-			free(cmd);
+			node_add_child(node, annotation ? annotation : node_new(NODE_SEQ));
 			return node;
 		}
 		if (strcmp(cmd, "xrightarrow") == 0 || strcmp(cmd, "xleftarrow") == 0 ||
@@ -2563,6 +2579,17 @@ static int draw_vector_symbol(PdfStream *s, const char *tex_name, double x, doub
 		}
 		return 1;
 	}
+	if (strcmp(tex_name, "iddots") == 0) {
+		double r = h * 0.05;
+		if (draw) {
+			for (int k = 0; k < 3; k++) {
+				double dx = x + h * (0.12 + k * 0.22);
+				double dy = y + h * (0.20 + k * 0.26);
+				pdf_printf(s, "q %.2f %.2f %.2f %.2f re f Q\n", dx - r, dy - r, r * 2.0, r * 2.0);
+			}
+		}
+		return 1;
+	}
 	return 0;
 }
 
@@ -2594,7 +2621,8 @@ static double symbol_advance_width(const char *tex_name, double h) {
 	if (strcmp(tex_name, "partial") == 0) return h * 0.58;
 	if (strcmp(tex_name, "nabla") == 0) return h * 0.72;
 	if (strcmp(tex_name, "ldots") == 0 || strcmp(tex_name, "cdots") == 0 ||
-		strcmp(tex_name, "ddots") == 0 || strcmp(tex_name, "dots") == 0) return h * 0.72;
+		strcmp(tex_name, "ddots") == 0 || strcmp(tex_name, "iddots") == 0 ||
+		strcmp(tex_name, "dots") == 0) return h * 0.72;
 	if (strcmp(tex_name, "vdots") == 0) return h * 0.44;
 	return h * 0.62;
 }
@@ -2807,6 +2835,30 @@ static char matrix_column_alignment(const AstNode *n, int column) {
 	return 'c';
 }
 
+static int matrix_vertical_rule_count(const AstNode *n, int boundary) {
+	if (!n || !n->align_spec || boundary < 0) return 0;
+	int columns = 0, count = 0, depth = 0;
+	for (const char *p = n->align_spec; *p; ++p) {
+		if (*p == '{') { ++depth; continue; }
+		if (*p == '}') { if (depth > 0) --depth; continue; }
+		if (depth > 0) continue;
+		if (*p == '|') {
+			if (columns == boundary) ++count;
+		} else if (*p == 'l' || *p == 'c' || *p == 'r') {
+			++columns;
+		}
+	}
+	return count;
+}
+
+static int matrix_horizontal_rule_count(const AstNode *n, int boundary) {
+	if (!n || boundary < 0) return 0;
+	int count = 0;
+	for (size_t i = 0; i < n->horizontal_rule_count; ++i)
+		if (n->horizontal_rules[i] == boundary) ++count;
+	return count;
+}
+
 static BoxMetrics layout_or_draw_node_d(PdfStream *s, const AstNode *n, double x, double y, double fs, int draw, int depth) {
 	BoxMetrics m = {0.0, fs * 0.80, fs * 0.25};
 	/* Keep deeply nested scripts visible; the final PDF transform handles tiny fit scales. */
@@ -2976,21 +3028,29 @@ static BoxMetrics layout_or_draw_node_d(PdfStream *s, const AstNode *n, double x
 
 	case NODE_OVERS: {
 		const AstNode *base = n->child_count >= 1 ? n->children[0] : NULL;
-		const AstNode *over = n->child_count >= 2 ? n->children[1] : NULL;
-		double over_fs = fs * 0.62;
+		const AstNode *annotation = n->child_count >= 2 ? n->children[1] : NULL;
+		int is_underset = n->text && strcmp(n->text, "underset") == 0;
+		double annotation_fs = fs * 0.62;
 		BoxMetrics bm = layout_or_draw_node_d(s, base, 0, 0, fs, 0, depth + 1);
-		BoxMetrics om = layout_or_draw_node_d(s, over, 0, 0, over_fs, 0, depth + 1);
-		double width = fmax(bm.width, om.width) + fs * 0.08;
+		BoxMetrics am = layout_or_draw_node_d(s, annotation, 0, 0, annotation_fs, 0, depth + 1);
+		double width = fmax(bm.width, am.width) + fs * 0.08;
 		double base_x = x + (width - bm.width) * 0.5;
-		double over_x = x + (width - om.width) * 0.5;
-		double over_y = y + bm.ascent + fs * 0.08 + om.descent;
+		double annotation_x = x + (width - am.width) * 0.5;
+		double annotation_y;
+		if (is_underset) {
+			annotation_y = y - bm.descent - fs * 0.08 - am.ascent;
+			m.ascent = bm.ascent;
+			m.descent = y - annotation_y + am.descent;
+		} else {
+			annotation_y = y + bm.ascent + fs * 0.08 + am.descent;
+			m.ascent = annotation_y - y + am.ascent;
+			m.descent = bm.descent;
+		}
 		if (draw) {
 			layout_or_draw_node_d(s, base, base_x, y, fs, 1, depth + 1);
-			layout_or_draw_node_d(s, over, over_x, over_y, over_fs, 1, depth + 1);
+			layout_or_draw_node_d(s, annotation, annotation_x, annotation_y, annotation_fs, 1, depth + 1);
 		}
 		m.width = width;
-		m.ascent = over_y - y + om.ascent;
-		m.descent = bm.descent;
 		break;
 	}
 
@@ -3178,9 +3238,11 @@ static BoxMetrics layout_or_draw_node_d(PdfStream *s, const AstNode *n, double x
 					am.descent += fs * 0.16;
 				} else if (strcmp(n->text, "hat") == 0 || strcmp(n->text, "widehat") == 0) {
 					double hy = y + am.ascent + fs * 0.08;
+					double hat_width = strcmp(n->text, "widehat") == 0 ? am.width : fmin(am.width, fs * 0.56);
+					double hat_x = x + (am.width - hat_width) * 0.5;
 					if (draw) {
 						pdf_printf(s, "q %.2f w 1 J 1 j %.2f %.2f m %.2f %.2f l %.2f %.2f l S Q\n",
-								   fs * 0.05, x, hy, x + am.width * 0.5, hy + fs * 0.16, x + am.width, hy);
+								   fs * 0.05, hat_x, hy, hat_x + hat_width * 0.5, hy + fs * 0.16, hat_x + hat_width, hy);
 					}
 					am.ascent += fs * 0.22;
 				} else if (strcmp(n->text, "acute") == 0 || strcmp(n->text, "grave") == 0 || strcmp(n->text, "check") == 0) {
@@ -3340,9 +3402,12 @@ static BoxMetrics layout_or_draw_node_d(PdfStream *s, const AstNode *n, double x
 			
 			if (draw) {
 				draw_tall_paren(s, open_d, x + fs * 0.04, bot_y, top_y, fs * 0.06);
-				double cur_y = y + grid_h * 0.5;
+				double grid_x = x + paren_w + fs * 0.10;
+			double grid_top = y + grid_h * 0.5;
+			double grid_bottom = y - grid_h * 0.5;
+			double cur_y = grid_top;
 				for (int r = 0; r < rows; r++) {
-					double cur_x = x + paren_w + fs * 0.10;
+					double cur_x = grid_x;
 					double base_r = cur_y - row_h[r] * 0.5;
 					for (int c = 0; c < cols; c++) {
 						size_t idx = (size_t)r * (size_t)cols + (size_t)c;
@@ -3357,6 +3422,41 @@ static BoxMetrics layout_or_draw_node_d(PdfStream *s, const AstNode *n, double x
 					cur_y -= (row_h[r] + row_gap);
 				}
 				draw_tall_paren(s, close_d, x + paren_w + grid_w + fs * 0.14, bot_y, top_y, fs * 0.06);
+
+				/* Draw array vertical separators from the column specification. */
+				for (int boundary = 1; boundary < cols; ++boundary) {
+					int rule_count = matrix_vertical_rule_count(n, boundary);
+					if (rule_count <= 0) continue;
+					double rule_x = grid_x;
+					for (int c = 0; c < boundary; ++c) rule_x += col_w[c];
+					rule_x += col_gap * ((double)boundary - 0.5);
+					for (int k = 0; k < rule_count; ++k) {
+						double offset = ((double)k - (double)(rule_count - 1) * 0.5) * fs * 0.075;
+						double vx = rule_x + offset;
+						pdf_printf(s, "q %.2f w %.2f %.2f m %.2f %.2f l S Q\n",
+							fs * 0.045, vx, grid_bottom, vx, grid_top);
+					}
+				}
+
+				/* Rule indices are row boundaries: 0 is top, rows is bottom. */
+				for (int boundary = 0; boundary <= rows; ++boundary) {
+					int rule_count = matrix_horizontal_rule_count(n, boundary);
+					if (rule_count <= 0) continue;
+					double rule_y;
+					if (boundary == 0) rule_y = grid_top;
+					else if (boundary == rows) rule_y = grid_bottom;
+					else {
+						double used_h = 0.0;
+						for (int r = 0; r < boundary; ++r) used_h += row_h[r];
+						rule_y = grid_top - used_h - row_gap * ((double)boundary - 0.5);
+					}
+					for (int k = 0; k < rule_count; ++k) {
+						double offset = ((double)k - (double)(rule_count - 1) * 0.5) * fs * 0.075;
+						double hy = rule_y + offset;
+						pdf_printf(s, "q %.2f w %.2f %.2f m %.2f %.2f l S Q\n",
+							fs * 0.045, grid_x, hy, grid_x + grid_w, hy);
+					}
+				}
 			}
 			
 			free(gm);
@@ -3657,7 +3757,7 @@ static LatexfRenderOptions latexf_render_options_default(void) {
 	options.bbox_width_pt = 0.0;
 	options.bbox_height_pt = 0.0;
 	options.font_size_pt = 15.0;
-	options.align = LATEXF_ALIGN_LEFT;
+	options.align = LATEXF_ALIGN_CENTER;
 	options.vertical_align = LATEXF_VALIGN_CENTER;
 	options.fit = LATEXF_FIT_SHRINK;
 	options.origin = LATEXF_ORIGIN_TOP_LEFT;
@@ -3682,20 +3782,30 @@ static PdfStream *doc_new_page(PdfDocument *doc, double page_h, double margin_x,
 
 static void render_formula_multipage(PdfDocument *doc, const AstNode *root,
 									 double page_w, double page_h, double margin_x, double fs) {
-	double top_start_y = page_h - 95.0;
+	double margin_y = 36.0;
 	double avail_w = page_w - 2.0 * margin_x;
-	if (avail_w < 80.0) avail_w = 80.0;
-	double avail_h = top_start_y - 45.0;
+	double avail_h = page_h - 2.0 * margin_y;
+	if (avail_w < 40.0) avail_w = page_w * 0.90;
+	if (avail_h < 24.0) avail_h = page_h * 0.90;
 	double effective_fs = fs;
-	PdfStream *page = doc_new_page(doc, page_h, margin_x, 1);
+	/* Standalone output contains only the formula, fitted and centered in the page area. */
+	PdfStream *page = doc_new_page(doc, page_h, margin_x, 0);
 	g_formula_line_width = avail_w;
-	BoxMetrics metrics = layout_or_draw_node_d(page, root, 0, 0, effective_fs, 0, 0);
-	if (metrics.ascent + metrics.descent > avail_h && metrics.ascent + metrics.descent > 1.0) {
-		effective_fs *= avail_h / (metrics.ascent + metrics.descent);
-		if (effective_fs < 3.0) effective_fs = 3.0;
-		metrics = layout_or_draw_node_d(page, root, 0, 0, effective_fs, 0, 0);
+	BoxMetrics metrics = {0.0, 0.0, 0.0};
+	for (int pass = 0; pass < 8; ++pass) {
+		metrics = layout_or_draw_node_d(page, root, 0.0, 0.0, effective_fs, 0, 0);
+		double content_h = metrics.ascent + metrics.descent;
+		double scale = 1.0;
+		if (metrics.width > avail_w && metrics.width > 0.0) scale = fmin(scale, avail_w / metrics.width);
+		if (content_h > avail_h && content_h > 0.0) scale = fmin(scale, avail_h / content_h);
+		if (scale >= 0.999 || effective_fs <= 1.2) break;
+		effective_fs = fmax(1.2, effective_fs * scale * 0.98);
 	}
-	layout_or_draw_node_d(page, root, margin_x, top_start_y, effective_fs, 1, 0);
+	metrics = layout_or_draw_node_d(page, root, 0.0, 0.0, effective_fs, 0, 0);
+	double draw_x = (page_w - metrics.width) * 0.5;
+	double content_h = metrics.ascent + metrics.descent;
+	double baseline = (page_h - content_h) * 0.5 + metrics.descent;
+	layout_or_draw_node_d(page, root, draw_x, baseline, effective_fs, 1, 0);
 	g_formula_line_width = 0.0;
 }
 

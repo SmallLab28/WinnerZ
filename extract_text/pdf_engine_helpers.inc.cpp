@@ -191,6 +191,7 @@ struct TextState {
     float tlm[6] = {1, 0, 0, 1, 0, 0};
     float font_size = 12.0f;
     std::string font_name = "Unknown";
+    std::string font_resource = "Unknown";
     float char_spacing = 0.0f;
     float word_spacing = 0.0f;
     float h_scale = 100.0f;
@@ -3219,25 +3220,46 @@ static WinColorSpaceDef classify_colorspace_ref(int ref_id,
     WinPdfObject obj = resolver->read_obj(ref_id);
     if (obj.is_stream && !obj.dict.empty()) {
         const int n = parse_int_in_dict(obj.dict, "/N", 0);
+        std::vector<uint8_t> icc_profile;
+        bool profile_decoded = false;
+        if (!obj.stream.empty()) {
+            icc_profile = decode_stream_data(obj.stream, obj.dict, resolver);
+            if (!icc_profile.empty()) profile_decoded = true;
+            else if (obj.dict.find("/Filter") == std::string::npos) {
+                icc_profile = obj.stream;
+                profile_decoded = true;
+            } else {
+                icc_profile = obj.stream;
+            }
+        }
         if (n == 1) {
-            return make_colorspace_def(WinColorSpaceKind::DeviceGray, 1);
+            WinColorSpaceDef out = make_colorspace_def(WinColorSpaceKind::DeviceGray, 1);
+            out.icc_profile_obj_id = ref_id;
+            out.icc_profile_data = std::move(icc_profile);
+            out.icc_profile_decoded = profile_decoded;
+            return out;
         }
         if (n == 3) {
             WinColorSpaceDef out = make_colorspace_def(WinColorSpaceKind::ICCBased, 3);
-            if (!obj.stream.empty()) {
-                std::vector<uint8_t> icc_profile = decode_stream_data(obj.stream, obj.dict, resolver);
-                if (icc_profile.empty()) {
-                    icc_profile = obj.stream;
-                }
-                parse_icc_rgb_profile_stream(icc_profile, out);
-            }
+            out.icc_profile_obj_id = ref_id;
+            out.icc_profile_data = icc_profile;
+            out.icc_profile_decoded = profile_decoded;
+            parse_icc_rgb_profile_stream(icc_profile, out);
             return out;
         }
         if (n == 4) {
-            return make_colorspace_def(WinColorSpaceKind::DeviceCMYK, 4);
+            WinColorSpaceDef out = make_colorspace_def(WinColorSpaceKind::DeviceCMYK, 4);
+            out.icc_profile_obj_id = ref_id;
+            out.icc_profile_data = std::move(icc_profile);
+            out.icc_profile_decoded = profile_decoded;
+            return out;
         }
         if (n > 0) {
-            return make_colorspace_def(WinColorSpaceKind::ICCBased, n);
+            WinColorSpaceDef out = make_colorspace_def(WinColorSpaceKind::ICCBased, n);
+            out.icc_profile_obj_id = ref_id;
+            out.icc_profile_data = std::move(icc_profile);
+            out.icc_profile_decoded = profile_decoded;
+            return out;
         }
     }
 
@@ -3389,10 +3411,62 @@ static WinColorSpaceDef classify_colorspace_expr(const std::string& expr,
 
         if (cs_name == "Indexed" || cs_name == "I") {
             WinColorSpaceDef out = make_colorspace_def(WinColorSpaceKind::Indexed, 1);
-            if (items.size() >= 2) {
+            if (items.size() >= 4) {
                 WinColorSpaceDef base = classify_colorspace_expr(items[1], resolver, named_defs, depth + 1);
+                out.component_count = 1;
                 out.alt_kind = base.kind;
                 out.alt_component_count = base.component_count;
+                out.indexed_base_space = std::make_shared<const WinColorSpaceDef>(base);
+
+                const std::string high_text = trim_copy(items[2]);
+                char* high_end = nullptr;
+                const long high_value = std::strtol(high_text.c_str(), &high_end, 10);
+                if (high_end != high_text.c_str() && *high_end == '\0' &&
+                    high_value >= 0 && high_value <= 255) {
+                    out.indexed_high_value = static_cast<int>(high_value);
+                }
+
+                std::string lookup_expr = trim_copy(items[3]);
+                int lookup_ref = 0;
+                if (parse_ref_id_from_expr(lookup_expr, lookup_ref) && resolver != nullptr) {
+                    const WinPdfObject lookup_obj = resolver->read_obj(lookup_ref);
+                    if (lookup_obj.is_stream) {
+                        out.indexed_lookup = decode_stream_data(
+                            lookup_obj.stream, lookup_obj.dict, resolver);
+                        if (out.indexed_lookup.empty() &&
+                            lookup_obj.dict.find("/Filter") == std::string::npos) {
+                            out.indexed_lookup = lookup_obj.stream;
+                        }
+                    } else {
+                        lookup_expr = trim_copy(lookup_obj.body);
+                    }
+                }
+
+                if (out.indexed_lookup.empty() && !lookup_expr.empty()) {
+                    std::vector<uint8_t> lookup_bytes(
+                        lookup_expr.begin(), lookup_expr.end());
+                    size_t lookup_pos = 0;
+                    while (lookup_pos < lookup_bytes.size() &&
+                           std::isspace(lookup_bytes[lookup_pos])) {
+                        ++lookup_pos;
+                    }
+                    if (lookup_pos < lookup_bytes.size() && lookup_bytes[lookup_pos] == '<' &&
+                        !(lookup_pos + 1 < lookup_bytes.size() && lookup_bytes[lookup_pos + 1] == '<')) {
+                        out.indexed_lookup = parse_hex_string(lookup_bytes, lookup_pos);
+                    } else if (lookup_pos < lookup_bytes.size() && lookup_bytes[lookup_pos] == '(') {
+                        out.indexed_lookup = parse_literal_string(lookup_bytes, lookup_pos);
+                    }
+                }
+
+                const size_t expected_lookup_bytes =
+                    (out.indexed_high_value >= 0 && base.component_count > 0)
+                        ? (static_cast<size_t>(out.indexed_high_value) + 1u) *
+                              static_cast<size_t>(base.component_count)
+                        : 0u;
+                if (expected_lookup_bytes == 0 ||
+                    out.indexed_lookup.size() < expected_lookup_bytes) {
+                    out.indexed_lookup.clear();
+                }
             }
             return out;
         }

@@ -271,6 +271,457 @@ def _call_text_json_compat(func, page_index, sort):
         return func(page_index)
 
 
+_PARAGRAPH_LINE_GAP_TOLERANCE = 5.0
+
+
+def _median(values):
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return (float(ordered[mid - 1]) + float(ordered[mid])) / 2.0
+
+
+def _lines_share_horizontal_flow(first, second):
+    """Return whether two nearby lines occupy the same inline text column."""
+    first_start = first["inline_start"]
+    first_end = first["inline_end"]
+    second_start = second["inline_start"]
+    second_end = second["inline_end"]
+    first_width = max(0.0, first_end - first_start)
+    second_width = max(0.0, second_end - second_start)
+    overlap = max(0.0, min(first_end, second_end) - max(first_start, second_start))
+    shorter_width = min(first_width, second_width)
+    overlap_ratio = overlap / shorter_width if shorter_width > 0.0 else 0.0
+    alignment_tolerance = max(2.0, min(4.0, 0.35 * min(first["line_height"], second["line_height"])))
+    aligned_edges = (
+        abs(first_start - second_start) <= alignment_tolerance or
+        abs(first_end - second_end) <= alignment_tolerance or
+        abs((first_start + first_end) - (second_start + second_end)) * 0.5 <= alignment_tolerance
+    )
+    return overlap_ratio >= 0.2 or aligned_edges
+
+
+def _span_text(span):
+    if "text" in span:
+        return str(span.get("text", ""))
+    parts = []
+    for char in span.get("chars", []):
+        value = char.get("c", "")
+        if isinstance(value, int):
+            try:
+                value = chr(value)
+            except (ValueError, OverflowError):
+                value = "\uFFFD"
+        parts.append(str(value))
+    return "".join(parts)
+
+
+def _paragraphs_from_page_dict(page_dict):
+    """Infer multi-line paragraphs using a page-coordinate line-gap tolerance."""
+    block_groups = []
+
+    for block_no, block in enumerate(page_dict.get("blocks", [])):
+        if block.get("type", 0) != 0:
+            continue
+
+        direction_groups = []
+        for line_no, line in enumerate(block.get("lines", [])):
+            spans = line.get("spans", [])
+            line_text = "".join(_span_text(span) for span in spans)
+            if not line_text.strip():
+                continue
+
+            bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
+            if len(bbox) != 4:
+                continue
+            x0, y0, x1, y1 = (float(value) for value in bbox)
+
+            direction = line.get("dir", (1.0, 0.0))
+            dx = float(direction[0]) if len(direction) >= 2 else 1.0
+            dy = float(direction[1]) if len(direction) >= 2 else 0.0
+            direction_length = math.hypot(dx, dy)
+            if direction_length == 0.0:
+                dx, dy = 1.0, 0.0
+            else:
+                dx /= direction_length
+                dy /= direction_length
+            if dx < 0.0 or (dx == 0.0 and dy < 0.0):
+                dx, dy = -dx, -dy
+
+            nx, ny = -dy, dx
+            corners = ((x0, y0), (x0, y1), (x1, y0), (x1, y1))
+            inline_projections = [x * dx + y * dy for x, y in corners]
+            normal_projections = [x * nx + y * ny for x, y in corners]
+            origin_projections = []
+            baseline_origin = None
+            for span in spans:
+                origin = span.get("origin")
+                if origin is not None and len(origin) >= 2:
+                    origin_projections.append(float(origin[0]) * nx + float(origin[1]) * ny)
+                    if baseline_origin is None:
+                        baseline_origin = [float(origin[0]), float(origin[1])]
+            if origin_projections:
+                baseline = _median(origin_projections)
+            else:
+                baseline = ((x0 + x1) * 0.5) * nx + ((y0 + y1) * 0.5) * ny
+                baseline_origin = [x0, y1]
+
+            record = {
+                "text": line_text.rstrip("\r\n"),
+                "bbox": [x0, y0, x1, y1],
+                "baseline": baseline,
+                "inline_start": min(inline_projections),
+                "inline_end": max(inline_projections),
+                "line_height": max(normal_projections) - min(normal_projections),
+                "dir": (dx, dy),
+                "wmode": int(line.get("wmode", 0)),
+                "block_no": block_no,
+                "line_no": line_no,
+                "baseline_origin": baseline_origin,
+                "runs": spans,
+            }
+
+            group = next((g for g in direction_groups
+                          if g["wmode"] == record["wmode"] and
+                          g["dir"][0] * dx + g["dir"][1] * dy >= 0.995), None)
+            if group is None:
+                group = {"dir": (dx, dy), "wmode": record["wmode"], "lines": []}
+                direction_groups.append(group)
+            group["lines"].append(record)
+
+        for group in direction_groups:
+            group["lines"].sort(key=lambda item: (item["baseline"], item["bbox"][0], item["line_no"]))
+            flow_tracks = []
+            for line in group["lines"]:
+                best_track = None
+                best_baseline = float("-inf")
+                for track in flow_tracks:
+                    previous = track["lines"][-1]
+                    if (previous["baseline"] < line["baseline"] and
+                            previous["baseline"] > best_baseline and
+                            _lines_share_horizontal_flow(previous, line)):
+                        best_track = track
+                        best_baseline = previous["baseline"]
+                if best_track is None:
+                    flow_tracks.append({"lines": [line]})
+                else:
+                    best_track["lines"].append(line)
+
+            for track in flow_tracks:
+                track_lines = track["lines"]
+                gaps = []
+                for index in range(1, len(track_lines)):
+                    gap = track_lines[index]["baseline"] - track_lines[index - 1]["baseline"]
+                    gaps.append({"gap": gap} if gap > 0.0 else None)
+                block_groups.append({"lines": track_lines, "gaps": gaps, "block_no": block_no})
+
+    paragraphs = []
+    for group in block_groups:
+        lines = group["lines"]
+        gaps = group["gaps"]
+        local_gaps = [item["gap"] for item in gaps if item is not None]
+        if not local_gaps:
+            continue
+        center = _median(local_gaps)
+
+        run = [lines[0]]
+
+        def emit_run(run_lines, run_gaps):
+            if len(run_lines) < 2:
+                return
+            bbox = [
+                min(item["bbox"][0] for item in run_lines),
+                min(item["bbox"][1] for item in run_lines),
+                max(item["bbox"][2] for item in run_lines),
+                max(item["bbox"][3] for item in run_lines),
+            ]
+            deviations = [abs(value - center) for value in run_gaps]
+            regularity = 1.0 - (_median(deviations) / max(_PARAGRAPH_LINE_GAP_TOLERANCE, 0.001)) if deviations else 0.0
+            geometry_confidence = max(0.0, min(1.0, regularity))
+            paragraphs.append({
+                "text": "\n".join(item["text"] for item in run_lines),
+                "bbox": bbox,
+                "block_no": group["block_no"],
+                "classification": "paragraph_candidate",
+                "confidence": round(0.45 + 0.35 * geometry_confidence, 3),
+                "lines": [{
+                    "text": item["text"],
+                    "bbox": item["bbox"],
+                    "baseline": item["baseline"],
+                    "baseline_origin": item["baseline_origin"],
+                    "direction": item["dir"],
+                    "wmode": item["wmode"],
+                    "block_no": item["block_no"],
+                    "line_no": item["line_no"],
+                    "runs": item["runs"],
+                } for item in run_lines],
+                "line_gaps": run_gaps,
+            })
+
+        run_gaps = []
+        for index, gap_info in enumerate(gaps):
+            previous_line = lines[index]
+            next_line = lines[index + 1]
+            if (gap_info is not None and
+                    _lines_share_horizontal_flow(previous_line, next_line) and
+                    abs(gap_info["gap"] - center) <= _PARAGRAPH_LINE_GAP_TOLERANCE):
+                run.append(next_line)
+                run_gaps.append(gap_info["gap"])
+            else:
+                emit_run(run, run_gaps)
+                run = [next_line]
+                run_gaps = []
+        emit_run(run, run_gaps)
+
+    paragraphs.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
+    return paragraphs
+
+
+def _chars_with_trace_indices(chars):
+    if not isinstance(chars, (list, tuple)):
+        return chars
+    out = []
+    for raw_char in chars:
+        if not isinstance(raw_char, dict):
+            out.append(raw_char)
+            continue
+        char = dict(raw_char)
+        trace_index = char.get("text_trace_index")
+        char["text_trace_index"] = trace_index if isinstance(trace_index, int) and trace_index >= 0 else None
+        out.append(char)
+    return out
+
+
+def _page_layout_from_dict(page_dict, page_index, tagged_structure=None, text_trace=None):
+    page_bbox = [0.0, 0.0, float(page_dict.get("width", 0.0)), float(page_dict.get("height", 0.0))]
+    page_width = max(1.0, page_bbox[2] - page_bbox[0])
+    raw_lines = []
+    font_sizes = []
+    blocks = []
+    for block_no, block in enumerate(page_dict.get("blocks", [])):
+        if block.get("type", 0) != 0:
+            continue
+        blocks.append((block_no, block))
+        for line_no, line in enumerate(block.get("lines", [])):
+            if len(line.get("bbox", ())) != 4:
+                continue
+            spans = line.get("spans", [])
+            text = "".join(_span_text(span) for span in spans).rstrip("\r\n")
+            if not text.strip():
+                continue
+            bbox = [float(v) for v in line["bbox"]]
+            origins = [span.get("origin") for span in spans if span.get("origin") is not None]
+            baseline = [float(v) for v in origins[0][:2]] if origins else [bbox[0], bbox[3]]
+            for span in spans:
+                try:
+                    size = float(span.get("size", 0.0))
+                except (TypeError, ValueError):
+                    size = 0.0
+                if size > 0.0:
+                    font_sizes.append(size)
+            raw_lines.append({
+                "text": text, "bbox": bbox, "block_no": block_no, "line_no": line_no,
+                "baseline": baseline, "direction": list(line.get("dir", (1.0, 0.0))),
+                "wmode": int(line.get("wmode", 0)), "runs": spans,
+            })
+
+    typical_font = _median(font_sizes) if font_sizes else 10.0
+    span_width_threshold = page_width * 0.70
+    x_tolerance = max(8.0, min(36.0, typical_font * 2.75))
+
+    # Seed columns from repeated line starts. Short page-number fragments are
+    # excluded so a right-aligned page number does not become another column.
+    anchor_clusters = []
+    for line in sorted(raw_lines, key=lambda item: item["bbox"][0]):
+        width = line["bbox"][2] - line["bbox"][0]
+        if width < typical_font * 2.0 or width >= span_width_threshold:
+            continue
+        x0 = line["bbox"][0]
+        cluster = min(anchor_clusters, key=lambda c: abs(c["anchor"] - x0), default=None)
+        if cluster is None or abs(cluster["anchor"] - x0) > x_tolerance:
+            anchor_clusters.append({"anchor": x0, "lines": [line]})
+        else:
+            cluster["lines"].append(line)
+            cluster["anchor"] = _median([member["bbox"][0] for member in cluster["lines"]])
+
+    significant = [cluster for cluster in anchor_clusters if len(cluster["lines"]) >= max(3, int(math.ceil(len(raw_lines) * 0.08)))]
+    column_structure_known = bool(significant)
+    if not significant:
+        fallback = [line for line in raw_lines if line["bbox"][2] - line["bbox"][0] < span_width_threshold]
+        significant = [{"anchor": _median([line["bbox"][0] for line in fallback]), "lines": fallback}] if fallback else []
+    significant.sort(key=lambda c: c["anchor"])
+
+    columns = []
+    for cluster in significant:
+        seed_lines = cluster["lines"]
+        columns.append({
+            "anchor": cluster["anchor"],
+            "base_bbox": [
+                min(line["bbox"][0] for line in seed_lines),
+                min(line["bbox"][1] for line in seed_lines),
+                max(line["bbox"][2] for line in seed_lines),
+                max(line["bbox"][3] for line in seed_lines),
+            ],
+            "bbox": [
+                min(line["bbox"][0] for line in seed_lines),
+                min(line["bbox"][1] for line in seed_lines),
+                max(line["bbox"][2] for line in seed_lines),
+                max(line["bbox"][3] for line in seed_lines),
+            ],
+            "candidates": [], "scores": [],
+        })
+    if not columns:
+        columns.append({"anchor": 0.0, "base_bbox": page_bbox[:], "bbox": page_bbox[:], "candidates": [], "scores": []})
+
+    paragraphs = _paragraphs_from_page_dict(page_dict)
+    candidates = []
+    covered = set()
+    for paragraph in paragraphs:
+        for line in paragraph["lines"]:
+            covered.add((line["block_no"], line["line_no"]))
+        candidates.append({
+            "text": paragraph["text"], "bbox": paragraph["bbox"],
+            "block_no": paragraph["block_no"], "classification": "paragraph_candidate",
+            "confidence": paragraph["confidence"], "line_gaps": paragraph["line_gaps"],
+            "lines": paragraph["lines"],
+        })
+    for line in raw_lines:
+        if (line["block_no"], line["line_no"]) in covered:
+            continue
+        candidates.append({
+            "text": line["text"], "bbox": line["bbox"], "block_no": line["block_no"],
+            "classification": "unknown", "confidence": 0.0, "line_gaps": [], "lines": [line],
+        })
+
+    spanning = []
+    for candidate in sorted(candidates, key=lambda item: (item["bbox"][1], item["bbox"][0])):
+        bbox = [float(v) for v in candidate["bbox"]]
+        width = max(0.0, bbox[2] - bbox[0])
+        if len(columns) > 1 and width >= span_width_threshold:
+            spanning.append(candidate)
+            continue
+        center = (bbox[0] + bbox[2]) * 0.5
+        best_index = 0
+        best_score = float("-inf")
+        for index, column in enumerate(columns):
+            cb = column["base_bbox"]
+            overlap = max(0.0, min(bbox[2], cb[2]) - max(bbox[0], cb[0]))
+            shorter = min(width, max(0.0, cb[2] - cb[0]))
+            overlap_ratio = overlap / shorter if shorter > 0 else 0.0
+            col_center = (cb[0] + cb[2]) * 0.5
+            score = 2.0 * overlap_ratio - abs(center - col_center) / page_width
+            if score > best_score:
+                best_index, best_score = index, score
+        column = columns[best_index]
+        column["candidates"].append(candidate)
+        column["scores"].append(max(0.2, min(0.8, 0.35 + best_score * 0.25)))
+        column["bbox"] = [
+            min(column["bbox"][0], bbox[0]), min(column["bbox"][1], bbox[1]),
+            max(column["bbox"][2], bbox[2]), max(column["bbox"][3], bbox[3]),
+        ]
+
+    tag_available = tagged_structure is True
+    tag_unknown = tagged_structure is None
+    source = "tagged_structure_unmapped" if tag_available else ("unknown" if tag_unknown else "geometric_inference")
+    layout_unknown = not column_structure_known
+    reading_confidence = 0.0 if (tag_available or tag_unknown or layout_unknown) else (0.35 if len(columns) < 2 else 0.55)
+
+    def layout_lines_for(candidate, parent_id):
+        out = []
+        for line_order, line in enumerate(candidate["lines"]):
+            line_id = "{}-l-{}".format(parent_id, line_order)
+            runs = []
+            for run_order, run in enumerate(line.get("runs", [])):
+                run_bbox = run.get("bbox", line["bbox"])
+                runs.append({
+                    "id": "{}-r-{}".format(line_id, run_order), "parent_id": line_id, "order": run_order,
+                    "text": _span_text(run), "bbox": [float(v) for v in run_bbox],
+                    "font": run.get("font"), "size": run.get("size"), "color": run.get("color"),
+                    "flags": run.get("flags"), "chars": _chars_with_trace_indices(run.get("chars")),
+                    "role": "unknown" if tag_available else "text_run",
+                    "confidence": 0.0 if tag_available or tag_unknown else 1.0,
+                })
+            out.append({
+                "id": line_id, "parent_id": parent_id, "order": line_order,
+                "text": line.get("text", ""), "bbox": [float(v) for v in line["bbox"]],
+                "baseline": line.get("baseline_origin", line.get("baseline")),
+                "direction": list(line.get("direction", line.get("dir", (1.0, 0.0)))),
+                "wmode": line.get("wmode", 0), "runs": runs,
+                "role": "unknown" if tag_available else "line",
+                "confidence": 0.0 if tag_available or tag_unknown else 0.8,
+            })
+        return out
+
+    out_columns = []
+    for column_no, column in enumerate(columns):
+        paragraph_nodes = []
+        for order, candidate in enumerate(sorted(column["candidates"], key=lambda item: (item["bbox"][1], item["bbox"][0]))):
+            paragraph_id = "p-{}".format(order)
+            layout_lines = []
+            for line_order, line in enumerate(candidate["lines"]):
+                line_id = "{}-l-{}".format(paragraph_id, line_order)
+                runs_out = []
+                for run_order, run in enumerate(line.get("runs", [])):
+                    run_bbox = run.get("bbox", line["bbox"])
+                    runs_out.append({
+                        "id": "{}-r-{}".format(line_id, run_order), "parent_id": line_id, "order": run_order,
+                        "text": _span_text(run), "bbox": [float(v) for v in run_bbox],
+                        "font": run.get("font"), "size": run.get("size"), "color": run.get("color"),
+                        "flags": run.get("flags"), "chars": _chars_with_trace_indices(run.get("chars")),
+                        "role": "unknown" if tag_available else "text_run",
+                        "confidence": 0.0 if tag_available or tag_unknown else 1.0,
+                    })
+                layout_lines.append({
+                    "id": line_id, "parent_id": paragraph_id, "order": line_order,
+                    "text": line.get("text", ""), "bbox": [float(v) for v in line["bbox"]],
+                    "baseline": line.get("baseline_origin", line.get("baseline")),
+                    "direction": list(line.get("direction", line.get("dir", (1.0, 0.0)))),
+                    "wmode": line.get("wmode", 0), "runs": runs_out,
+                    "role": "unknown" if tag_available else "line",
+                    "confidence": 0.0 if tag_available or tag_unknown else 0.8,
+                })
+            paragraph_nodes.append({
+                "id": paragraph_id, "parent_id": "column-{}".format(column_no), "order": order,
+                "text": candidate["text"], "bbox": [float(v) for v in candidate["bbox"]],
+                "classification": "unknown" if tag_available else candidate["classification"],
+                "line_gaps": candidate["line_gaps"], "lines": layout_lines,
+                "confidence": 0.0 if tag_available or tag_unknown else candidate["confidence"],
+            })
+        out_columns.append({
+            "id": "column-{}".format(column_no), "parent_id": "region-0",
+            "order": None if (tag_available or tag_unknown or layout_unknown) else column_no,
+            "bbox": [float(v) for v in column["bbox"]],
+            "classification": "unknown" if (tag_available or tag_unknown or layout_unknown) else "column_candidate",
+            "confidence": 0.0 if (tag_available or tag_unknown or layout_unknown) else (_median(column["scores"]) if column["scores"] else 0.35),
+            "paragraphs": paragraph_nodes,
+        })
+
+    return {
+        "layout_version": 1, "page_index": page_index,
+        "coordinate_space": "cropped page coordinates, origin at top-left",
+        "structure_tree_present": tagged_structure, "structure_source": source,
+        "reading_order_confidence": reading_confidence,
+        "unknowns": (["tagged structure is present but cannot yet be mapped to glyphs"] if tag_available else
+                     ["tagged-structure availability is unknown"] if tag_unknown else
+                     ["no repeated line anchors; column structure is unknown"] if layout_unknown else
+                     ["paragraphs and columns are geometric candidates, not source semantics"]),
+        "regions": [{
+            "id": "region-0", "parent_id": None, "order": 0, "bbox": page_bbox,
+            "classification": "page", "confidence": 1.0, "columns": out_columns,
+            "spanning_blocks": [{
+                "id": "spanning-{}".format(index), "parent_id": "region-0", "order": index,
+                "bbox": [float(v) for v in item["bbox"]],
+                "block_no": item["block_no"], "text": item["text"],
+                "line_gaps": item["line_gaps"],
+                "lines": layout_lines_for(item, "spanning-{}".format(index)),
+                "classification": "unknown", "confidence": 0.0 if tag_available or tag_unknown else 0.35,
+            } for index, item in enumerate(spanning)],
+        }],
+    }
+
 def _render_data_is_placeholder(data):
     return False
 
@@ -520,6 +971,8 @@ class Page:
             return _call_text_json_compat(
                 self.doc._core_doc.get_blocks, self.index, sort
             )
+        if mode in ("paragraph", "paragraphs"):
+            return _paragraphs_from_page_dict(self.get_text("dict", sort=sort))
         if mode == "text":
             if hasattr(self.doc._core_doc, "get_text_plain"):
                 return _call_text_json_compat(
@@ -530,6 +983,33 @@ class Page:
             )
             return "".join(block.get("text", "") for block in blocks)
         raise ValueError("Unsupported text mode: {}".format(mode))
+
+    def get_text_trace(self):
+        """Return per-glyph placements, trace indices, and estimated/exact ink bounds."""
+        if not hasattr(self.doc._core_doc, "get_text_trace"):
+            raise NotImplementedError("get_text_trace is not supported by the core")
+        return self.doc._core_doc.get_text_trace(self.index)
+
+    def get_page_scene(self, appearance_mode="normal"):
+        """Return ordered page items using normal, rollover, or down annotation appearances."""
+        if not hasattr(self.doc._core_doc, "get_page_scene"):
+            raise NotImplementedError("get_page_scene is not supported by the core")
+        return self.doc._core_doc.get_page_scene(self.index, appearance_mode)
+
+    def get_page_layout(self):
+        """Return layout hierarchy; each source character links by text_trace_index."""
+        tagged_structure = None
+        if hasattr(self.doc._core_doc, "has_structure_tree"):
+            tagged_structure = bool(self.doc._core_doc.has_structure_tree())
+        return _page_layout_from_dict(
+            self.get_text("rawdict"), self.index, tagged_structure
+        )
+
+    def get_page_geometry(self):
+        """Return PDF page boxes, rotation, UserUnit, and coordinate transforms."""
+        if not hasattr(self.doc._core_doc, "get_page_geometry"):
+            raise NotImplementedError("get_page_geometry is not supported by the core")
+        return self.doc._core_doc.get_page_geometry(self.index)
 
     def get_drawings(self):
         raw = self.doc._core_doc.get_drawings(self.index)
@@ -849,6 +1329,12 @@ class Document:
         if hasattr(self._core_doc, "get_fonts"):
             return self._core_doc.get_fonts(page_index)
         return []
+
+    def get_glyph_metrics(self, font_obj_id, glyph_ids):
+        """Return design-unit advance/bbox metrics for font-program glyph IDs."""
+        if not hasattr(self._core_doc, "get_glyph_metrics"):
+            raise NotImplementedError("get_glyph_metrics is not supported by the core")
+        return self._core_doc.get_glyph_metrics(int(font_obj_id), [int(gid) for gid in glyph_ids])
 
     def extract_font(self, font_obj_id):
         """

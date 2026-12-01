@@ -4,6 +4,7 @@
 #include "bidi_imp.hpp"
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace WinExtract {
 
@@ -74,6 +75,27 @@ static void merge_rect(Rect& dst, const Rect& src, bool& has_value) {
     dst.y1 = std::max(dst.y1, src.y1);
 }
 
+static void copy_extended_scene_state(WinPageSceneItem& item, const WinSceneGraphicsState& state) {
+    item.rendering_intent = state.rendering_intent;
+    item.flatness_tolerance = state.flatness_tolerance;
+    item.blend_mode_raw = state.blend_mode_raw;
+    item.soft_mask_dictionary = state.soft_mask_dictionary;
+    item.soft_mask_transfer_obj_id = state.soft_mask_transfer_obj_id;
+    item.soft_mask_background = state.soft_mask_background;
+    item.overprint_fill = state.overprint_fill;
+    item.overprint_stroke = state.overprint_stroke;
+    item.overprint_mode = state.overprint_mode;
+    item.has_overprint_fill = state.has_overprint_fill;
+    item.has_overprint_stroke = state.has_overprint_stroke;
+    item.has_overprint_mode = state.has_overprint_mode;
+    item.transparency_group_obj_id = state.transparency_group_obj_id;
+    item.transparency_group_color_space = state.transparency_group_color_space;
+    item.transparency_group_dictionary = state.transparency_group_dictionary;
+    item.transparency_group_isolated = state.transparency_group_isolated;
+    item.transparency_group_knockout = state.transparency_group_knockout;
+    item.has_transparency_group = state.has_transparency_group;
+}
+
 WinTextExtractor::WinTextExtractor() {
     cur_block = nullptr; cur_line = nullptr;
     last_line = nullptr;
@@ -87,6 +109,12 @@ WinTextExtractor::WinTextExtractor() {
 void WinTextExtractor::begin_page(float width, float height) {
     page.mediabox = {0, 0, width, height};
     page.blocks.clear();
+    page.scene.clear();
+    page.scene_operator_diagnostics.clear();
+    text_trace_glyphs.clear();
+    next_paint_order = 0;
+    current_source_content_obj_id = -1;
+    active_text_trace_index_ = -1;
     cur_block = nullptr; cur_line = nullptr;
     last_line = nullptr;
     last_char = ' '; last_bidi = 0;
@@ -97,6 +125,282 @@ void WinTextExtractor::begin_page(float width, float height) {
 
 void WinTextExtractor::hint_new_text_obj() {
     new_obj = true;
+}
+
+int WinTextExtractor::add_text_trace_glyph(const WinTextTraceGlyph& glyph) {
+    WinTextTraceGlyph recorded = glyph;
+    recorded.paint_order = next_paint_order++;
+    recorded.source_content_obj_id = current_source_content_obj_id;
+    const int trace_index = static_cast<int>(text_trace_glyphs.size());
+    text_trace_glyphs.push_back(std::move(recorded));
+
+    WinPageSceneItem item;
+    item.type = WinSceneItemType::TEXT_GLYPH;
+    item.paint_order = text_trace_glyphs.back().paint_order;
+    item.source_content_obj_id = current_source_content_obj_id;
+    item.text_trace_index = trace_index;
+    item.transform = text_trace_glyphs.back().glyph_matrix;
+    item.has_transform = true;
+    item.has_clip_box = text_trace_glyphs.back().has_clip_box;
+    item.clip_box = text_trace_glyphs.back().clip_box;
+    item.clip_paths = text_trace_glyphs.back().clip_paths;
+    item.marked_content_tags = text_trace_glyphs.back().marked_content_tags;
+    item.marked_content_id = text_trace_glyphs.back().marked_content_id;
+    item.optional_content_name = text_trace_glyphs.back().optional_content_name;
+    item.optional_content_obj_id = text_trace_glyphs.back().optional_content_obj_id;
+    item.optional_content_dictionary = text_trace_glyphs.back().optional_content_dictionary;
+    item.fill_alpha = text_trace_glyphs.back().fill_alpha;
+    item.stroke_alpha = text_trace_glyphs.back().stroke_alpha;
+    item.rendering_intent = text_trace_glyphs.back().rendering_intent;
+    item.flatness_tolerance = text_trace_glyphs.back().flatness_tolerance;
+    item.fill_color_space = text_trace_glyphs.back().fill_color_space;
+    item.fill_color_components = text_trace_glyphs.back().fill_color_components;
+    item.stroke_color_space = text_trace_glyphs.back().stroke_color_space;
+    item.stroke_color_components = text_trace_glyphs.back().stroke_color_components;
+    item.alpha_is_shape = text_trace_glyphs.back().alpha_is_shape;
+    item.text_knockout = text_trace_glyphs.back().text_knockout;
+    item.blend_mode = text_trace_glyphs.back().blend_mode;
+    item.soft_mask_mode = text_trace_glyphs.back().soft_mask_mode;
+    item.blend_mode_raw = text_trace_glyphs.back().blend_mode_raw;
+    item.soft_mask_obj_id = text_trace_glyphs.back().soft_mask_obj_id;
+    item.soft_mask_dictionary = text_trace_glyphs.back().soft_mask_dictionary;
+    item.soft_mask_transfer_obj_id = text_trace_glyphs.back().soft_mask_transfer_obj_id;
+    item.soft_mask_background = text_trace_glyphs.back().soft_mask_background;
+    item.overprint_fill = text_trace_glyphs.back().overprint_fill;
+    item.overprint_stroke = text_trace_glyphs.back().overprint_stroke;
+    item.overprint_mode = text_trace_glyphs.back().overprint_mode;
+    item.transparency_group_obj_id = text_trace_glyphs.back().transparency_group_obj_id;
+    item.transparency_group_color_space = text_trace_glyphs.back().transparency_group_color_space;
+    item.transparency_group_dictionary = text_trace_glyphs.back().transparency_group_dictionary;
+    item.transparency_group_isolated = text_trace_glyphs.back().transparency_group_isolated;
+    item.transparency_group_knockout = text_trace_glyphs.back().transparency_group_knockout;
+    item.has_transparency_group = text_trace_glyphs.back().has_transparency_group;
+    item.actual_text = text_trace_glyphs.back().actual_text;
+    item.text_trace_index = trace_index;
+    page.scene.push_back(std::move(item));
+    return trace_index;
+}
+
+void WinTextExtractor::add_scene_operator_diagnostic(const std::string& code,
+                                                      const std::string& operator_name,
+                                                      const std::string& message,
+                                                      uint64_t stream_offset,
+                                                      const std::string& resource_name) {
+    WinSceneOperatorDiagnostic diagnostic;
+    diagnostic.code = code;
+    diagnostic.operator_name = operator_name;
+    diagnostic.message = message;
+    diagnostic.resource_name = resource_name;
+    diagnostic.source_content_obj_id = current_source_content_obj_id;
+    diagnostic.stream_offset = stream_offset;
+    page.scene_operator_diagnostics.push_back(std::move(diagnostic));
+}
+
+void WinTextExtractor::add_scene_image(const std::string& resource_name,
+                                       const WinImageXObject& image,
+                                       const Rect& bbox,
+                                       const float transform[6],
+                                       bool has_clip_box,
+                                       const Rect& clip_box,
+                                       const std::vector<WinSceneClipPath>& clip_paths,
+                                       const WinSceneGraphicsState& graphics_state) {
+    WinPageSceneItem item;
+    item.type = WinSceneItemType::IMAGE;
+    item.paint_order = next_paint_order++;
+    item.source_content_obj_id = current_source_content_obj_id;
+    item.text_trace_index = active_text_trace_index_;
+    item.bbox = bbox;
+    item.has_bbox = true;
+    for (int i = 0; i < 6; ++i) item.transform[static_cast<size_t>(i)] = transform[i];
+    item.has_transform = true;
+    item.has_clip_box = has_clip_box;
+    item.clip_box = clip_box;
+    item.clip_paths = clip_paths;
+    item.marked_content_tags = graphics_state.marked_content_tags;
+    item.marked_content_id = graphics_state.marked_content_id;
+    item.optional_content_name = graphics_state.optional_content_name;
+    item.optional_content_obj_id = graphics_state.optional_content_obj_id;
+    item.optional_content_dictionary = graphics_state.optional_content_dictionary;
+    item.resource_name = resource_name;
+    item.resource_obj_id = image.obj_id;
+    item.resource_smask_obj_id = image.smask_obj_id;
+    item.resource_mask_obj_id = image.mask_obj_id;
+    item.image_mask = image.image_mask;
+    item.image_interpolate = image.interpolate;
+    item.image_smask_in_data = image.smask_in_data;
+    item.image_mask_color_key = image.mask_color_key;
+    item.image_width = image.width;
+    item.image_height = image.height;
+    item.bits_per_component = image.bits_per_component;
+    item.color_space = image.color_space;
+    item.filter = image.filter;
+    item.image_decode = image.decode;
+    item.image_indexed_palette = image.indexed_palette;
+    item.fill_alpha = graphics_state.fill_alpha;
+    item.stroke_alpha = graphics_state.stroke_alpha;
+    item.alpha_is_shape = graphics_state.alpha_is_shape;
+    item.text_knockout = graphics_state.text_knockout;
+    item.blend_mode = graphics_state.blend_mode;
+    item.soft_mask_mode = graphics_state.soft_mask_mode;
+    item.soft_mask_obj_id = graphics_state.soft_mask_obj_id;
+    copy_extended_scene_state(item, graphics_state);
+    item.line_cap = graphics_state.line_cap;
+    item.line_join = graphics_state.line_join;
+    item.miter_limit = graphics_state.miter_limit;
+    item.dash_phase = graphics_state.dash_phase;
+    item.dashes = graphics_state.dashes;
+    page.scene.push_back(std::move(item));
+}
+
+void WinTextExtractor::add_scene_inline_image(const Rect& bbox, const float transform[6],
+                                               bool has_clip_box, const Rect& clip_box,
+                                               const std::vector<WinSceneClipPath>& clip_paths,
+                                               const WinSceneGraphicsState& graphics_state,
+                                               const std::string& raw_dictionary,
+                                               std::vector<uint8_t> encoded_data,
+                                               int width, int height, int bits_per_component,
+                                               const std::string& color_space, const std::string& filter) {
+    WinPageSceneItem item;
+    item.type = WinSceneItemType::INLINE_IMAGE;
+    item.paint_order = next_paint_order++;
+    item.source_content_obj_id = current_source_content_obj_id;
+    item.text_trace_index = active_text_trace_index_;
+    item.bbox = bbox;
+    item.has_bbox = true;
+    for (int i = 0; i < 6; ++i) item.transform[static_cast<size_t>(i)] = transform[i];
+    item.has_transform = true;
+    item.has_clip_box = has_clip_box;
+    item.clip_box = clip_box;
+    item.clip_paths = clip_paths;
+    item.marked_content_tags = graphics_state.marked_content_tags;
+    item.marked_content_id = graphics_state.marked_content_id;
+    item.optional_content_name = graphics_state.optional_content_name;
+    item.optional_content_obj_id = graphics_state.optional_content_obj_id;
+    item.optional_content_dictionary = graphics_state.optional_content_dictionary;
+    item.fill_alpha = graphics_state.fill_alpha;
+    item.stroke_alpha = graphics_state.stroke_alpha;
+    item.alpha_is_shape = graphics_state.alpha_is_shape;
+    item.text_knockout = graphics_state.text_knockout;
+    item.blend_mode = graphics_state.blend_mode;
+    item.soft_mask_mode = graphics_state.soft_mask_mode;
+    item.soft_mask_obj_id = graphics_state.soft_mask_obj_id;
+    copy_extended_scene_state(item, graphics_state);
+    item.resource_kind = "inline_image";
+    item.raw_dictionary = raw_dictionary;
+    item.encoded_data = std::move(encoded_data);
+    item.image_width = width;
+    item.image_height = height;
+    item.bits_per_component = bits_per_component;
+    item.color_space = color_space;
+    item.filter = filter;
+    page.scene.push_back(std::move(item));
+}
+
+void WinTextExtractor::add_scene_resource(const std::string& kind, const std::string& resource_name,
+                                           int resource_obj_id, const Rect& bbox, const float transform[6],
+                                           bool has_clip_box, const Rect& clip_box,
+                                           const std::vector<WinSceneClipPath>& clip_paths,
+                                           const WinSceneGraphicsState& graphics_state,
+                                           const std::string& raw_dictionary,
+                                           std::vector<uint8_t> encoded_data) {
+    WinPageSceneItem item;
+    item.type = kind == "shading" ? WinSceneItemType::SHADING :
+                kind == "pattern" ? WinSceneItemType::PATTERN : WinSceneItemType::ANNOTATION;
+    item.paint_order = next_paint_order++;
+    item.source_content_obj_id = current_source_content_obj_id;
+    item.text_trace_index = active_text_trace_index_;
+    item.bbox = bbox;
+    item.has_bbox = true;
+    for (int i = 0; i < 6; ++i) item.transform[static_cast<size_t>(i)] = transform[i];
+    item.has_transform = true;
+    item.has_clip_box = has_clip_box;
+    item.clip_box = clip_box;
+    item.clip_paths = clip_paths;
+    item.marked_content_tags = graphics_state.marked_content_tags;
+    item.marked_content_id = graphics_state.marked_content_id;
+    item.optional_content_name = graphics_state.optional_content_name;
+    item.optional_content_obj_id = graphics_state.optional_content_obj_id;
+    item.optional_content_dictionary = graphics_state.optional_content_dictionary;
+    item.fill_alpha = graphics_state.fill_alpha;
+    item.stroke_alpha = graphics_state.stroke_alpha;
+    item.alpha_is_shape = graphics_state.alpha_is_shape;
+    item.text_knockout = graphics_state.text_knockout;
+    item.blend_mode = graphics_state.blend_mode;
+    item.soft_mask_mode = graphics_state.soft_mask_mode;
+    item.soft_mask_obj_id = graphics_state.soft_mask_obj_id;
+    copy_extended_scene_state(item, graphics_state);
+    item.resource_kind = kind;
+    item.resource_name = resource_name;
+    item.resource_obj_id = resource_obj_id;
+    item.raw_dictionary = raw_dictionary;
+    item.encoded_data = std::move(encoded_data);
+    page.scene.push_back(std::move(item));
+}
+
+void WinTextExtractor::add_scene_path(const Rect& bbox,
+                                      const std::vector<WinScenePathSegment>& path,
+                                      const std::string& paint_operator,
+                                      bool fill, bool stroke, bool even_odd_fill,
+                                      uint32_t fill_color, uint32_t stroke_color,
+                                      float line_width, bool has_line_width,
+                                      bool has_clip_box, const Rect& clip_box,
+                                      const std::vector<WinSceneClipPath>& clip_paths,
+                                      const WinSceneGraphicsState& graphics_state,
+                                      const float path_source_ctm[6]) {
+    WinPageSceneItem item;
+    item.type = WinSceneItemType::VECTOR_PATH;
+    item.paint_order = next_paint_order++;
+    item.source_content_obj_id = current_source_content_obj_id;
+    item.text_trace_index = active_text_trace_index_;
+    item.bbox = bbox;
+    item.has_bbox = true;
+    item.has_clip_box = has_clip_box;
+    item.clip_box = clip_box;
+    item.clip_paths = clip_paths;
+    item.path = path;
+    item.marked_content_tags = graphics_state.marked_content_tags;
+    item.marked_content_id = graphics_state.marked_content_id;
+    item.optional_content_name = graphics_state.optional_content_name;
+    item.optional_content_obj_id = graphics_state.optional_content_obj_id;
+    item.optional_content_dictionary = graphics_state.optional_content_dictionary;
+    item.paint_operator = paint_operator;
+    item.fill_pattern_name = graphics_state.fill_pattern_name;
+    item.fill_pattern_obj_id = graphics_state.fill_pattern_obj_id;
+    item.fill_pattern_dictionary = graphics_state.fill_pattern_dictionary;
+    item.fill_pattern_stream = graphics_state.fill_pattern_stream;
+    item.stroke_pattern_name = graphics_state.stroke_pattern_name;
+    item.stroke_pattern_obj_id = graphics_state.stroke_pattern_obj_id;
+    item.stroke_pattern_dictionary = graphics_state.stroke_pattern_dictionary;
+    item.stroke_pattern_stream = graphics_state.stroke_pattern_stream;
+    item.fill = fill;
+    item.stroke = stroke;
+    item.even_odd_fill = even_odd_fill;
+    item.fill_color = fill_color;
+    item.stroke_color = stroke_color;
+    item.fill_color_space = graphics_state.fill_color_space;
+    item.fill_color_components = graphics_state.fill_color_components;
+    item.stroke_color_space = graphics_state.stroke_color_space;
+    item.stroke_color_components = graphics_state.stroke_color_components;
+    item.line_width = line_width;
+    item.has_line_width = has_line_width;
+    item.line_cap = graphics_state.line_cap;
+    item.line_join = graphics_state.line_join;
+    item.miter_limit = graphics_state.miter_limit;
+    item.dash_phase = graphics_state.dash_phase;
+    item.dashes = graphics_state.dashes;
+    item.fill_alpha = graphics_state.fill_alpha;
+    item.stroke_alpha = graphics_state.stroke_alpha;
+    item.alpha_is_shape = graphics_state.alpha_is_shape;
+    item.text_knockout = graphics_state.text_knockout;
+    item.blend_mode = graphics_state.blend_mode;
+    item.soft_mask_mode = graphics_state.soft_mask_mode;
+    item.soft_mask_obj_id = graphics_state.soft_mask_obj_id;
+    copy_extended_scene_state(item, graphics_state);
+    if (path_source_ctm != nullptr) {
+        for (int i = 0; i < 6; ++i) item.path_source_ctm[static_cast<size_t>(i)] = path_source_ctm[i];
+        item.has_path_source_ctm = true;
+    }
+    page.scene.push_back(std::move(item));
 }
 
 static bool is_within_fake_bold_distance(float a, float b, float size) {
@@ -195,7 +499,7 @@ static int normalize_whitespace(int c) {
 void WinTextExtractor::add_char(int unicode, float x, float y, float adv, float matrix[6], 
                   const std::string& font_name, float size, uint32_t color, 
                   bool bold, bool italic, bool serif, bool mono, int wmode, float ascender, float descender, 
-                  int bidi_level, bool has_real_glyph) 
+                  int bidi_level, bool has_real_glyph, int text_trace_index)
 {
     if (unicode == -1) return;
     if (unicode == '\r' || unicode == '\n') return;
@@ -206,9 +510,9 @@ void WinTextExtractor::add_char(int unicode, float x, float y, float adv, float 
         int lig[3];
         int n = 0;
         if (expand_ligature(c, lig, n)) {
-            add_char_imp(lig[0], main_glyph, adv, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false);
+            add_char_imp(lig[0], main_glyph, adv, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false, text_trace_index);
             for (int i = 1; i < n; ++i)
-                add_char_imp(lig[i], -1, 0, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false);
+                add_char_imp(lig[i], -1, 0, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false, text_trace_index);
             return;
         }
         // Alphabetic and Arabic presentation forms -> compatibility decompose.
@@ -216,9 +520,9 @@ void WinTextExtractor::add_char(int unicode, float x, float y, float adv, float 
             uint32_t decomp[18];
             int n2 = ucdn_compat_decompose((uint32_t)c, decomp);
             if (n2 > 0) {
-                add_char_imp((int)decomp[0], main_glyph, adv, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false);
+                add_char_imp((int)decomp[0], main_glyph, adv, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false, text_trace_index);
                 for (int i = 1; i < n2; ++i)
-                    add_char_imp((int)decomp[i], -1, 0, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false);
+                    add_char_imp((int)decomp[i], -1, 0, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false, text_trace_index);
                 return;
             }
         }
@@ -228,7 +532,7 @@ void WinTextExtractor::add_char(int unicode, float x, float y, float adv, float 
         c = normalize_whitespace(c);
     }
 
-    add_char_imp(c, main_glyph, adv, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false);
+    add_char_imp(c, main_glyph, adv, matrix, font_name, size, color, bold, italic, serif, mono, wmode, bidi, false, ascender, descender, false, text_trace_index);
 }
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -453,7 +757,8 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
 
 void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6], const std::string& font_name,
                                     float size, uint32_t color, bool bold, bool italic, bool serif, bool mono,
-                                    int wmode, int bidi, bool force_new_line, float ascender, float descender, bool is_synthetic_space) 
+                                    int wmode, int bidi, bool force_new_line, float ascender, float descender, bool is_synthetic_space,
+                                    int text_trace_index)
 {
     InternalMatrix m = { matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5] };
     bool new_para = false;
@@ -550,6 +855,7 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
         wc.is_serif = serif; wc.is_mono = mono; wc.font_name = font_name;
         wc.ascender = ascender;
         wc.descender = descender;
+        wc.text_trace_index = text_trace_index;
         
         wc.quad = make_quad(pen, pen, ascender, descender, wmode);
         
@@ -674,6 +980,7 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
     wc.is_synthetic = is_synthetic_space;
     wc.ascender = ascender;
     wc.descender = descender;
+    wc.text_trace_index = text_trace_index;
     
     wc.quad = make_quad(p, q, ascender, descender, wmode);
     

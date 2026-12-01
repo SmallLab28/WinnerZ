@@ -51,6 +51,7 @@
 #include <limits>
 #include <cmath>
 #include <sstream>
+#include <string_view>
 
 // --- Section 1: Global cache + wz_* parsers (outside any namespace) ---
 #include "pdf_engine_utils.inc.cpp"
