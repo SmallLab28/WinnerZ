@@ -68,3 +68,9 @@ bak/
 pdfium.dll*
 data/
 cmake.bak
+
+# Ship the platform-specific PDFium binaries used by wheel builds.
+!third-party/linux-*/lib/libpdfium.so
+!third-party/osx-*/lib/libpdfium.dylib
+!third-party/win-*/lib/pdfium.dll.lib
+!third-party/win-*/bin/pdfium.dll
