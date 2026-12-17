@@ -25,7 +25,7 @@ jobs:
           - os: macos-26-intel
             cibw_archs: "x86_64"
           - os: macos-26
-            cibw_archs: "x86_64"
+            cibw_archs: "arm64"
 
     steps:
       - uses: actions/checkout@v4
