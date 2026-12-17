@@ -62,6 +62,10 @@ add_library(WinnerZ STATIC
     redactor/redactor.cpp
     src/preview_pdf.cpp
     extract_text/extractor_logic.cpp
+    extract_text/page_scene.cpp
+    extract_text/page_layout_mode.cpp
+    extract_text/scene_visible_geometry.cpp
+    extract_text/paragraph_mode.cpp
     extract_text/pdf_engine.cpp
     extract_text/parse.cpp
     extract_text/xref.cpp

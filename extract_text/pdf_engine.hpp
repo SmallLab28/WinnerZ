@@ -16,6 +16,7 @@
 #include "extractor_logic.hpp"
 #include "decoder_inflate.hpp"
 #include "mapped_file.hpp"
+#include "preview_pdf.hpp"
 #include <mutex>
 #include <shared_mutex>
 #include "pdf_font_metrics.hpp"
@@ -254,6 +255,21 @@ struct WinPageGeometry {
     float user_unit = 1.0f;
 };
 
+// Language-neutral result returned by the native page-scene pipeline.
+struct WinExtractedPage {
+    WinPage page;
+    WinPageGeometry geo;
+    std::vector<WinTextTraceGlyph> text_trace;
+};
+
+struct WinPageSceneRenderedData {
+    WinExtractedPage extracted;
+    winnerz::PreviewImage raster;
+    std::string render_scope = "page_graphics_composite";
+    std::string renderer = "PDFium";
+    std::string text_hide_scope = "page_text_objects";
+};
+
 // One annotation appearance stream (normal, rollover, or down).
 struct WinPageAnnotationAppearance {
     std::string mode;
@@ -351,6 +367,24 @@ public:
     std::shared_ptr<const WinFormXObjectMap> get_page_form_xobject_map(int page_idx);
     std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx);
     WinPageGeometry   get_page_geometry(int page_idx);
+    WinExtractedPage get_page_scene_data(int page_idx,
+                                         const std::string& appearance_mode = "normal",
+                                         bool include_trace_ink_geometry = false);
+    std::string get_page_paragraphs_json(int page_idx, bool sort_output = false);
+    std::string get_page_layout_json(int page_idx, bool sort_output = false);
+    std::string get_page_paragraphs_with_layout_json(int page_idx, bool sort_output = false);
+    bool get_page_scene_rendered_data(int page_idx,
+                                      float scale,
+                                      const std::array<float, 4>* clip,
+                                      WinPageSceneRenderedData& out,
+                                      std::string* error_message = nullptr,
+                                      const std::string& appearance_mode = "normal");
+    bool render_page_preview(int page_idx,
+                             float scale,
+                             const std::array<float, 4>* clip,
+                             winnerz::PreviewImage& out_image,
+                             std::string* error_message = nullptr,
+                             bool hide_text = false) const;
     std::vector<WinOutputIntent> get_document_output_intents();
     bool has_structure_tree();
     int get_page_struct_parents_key(int page_idx);

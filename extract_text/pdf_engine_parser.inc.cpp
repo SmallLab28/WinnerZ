@@ -6384,6 +6384,17 @@ WinPageGeometry WinPdfDocument::get_page_geometry(int page_idx) {
     return geo;
 }
 
+bool WinPdfDocument::render_page_preview(int page_idx,
+                                         float scale,
+                                         const std::array<float, 4>* clip,
+                                         winnerz::PreviewImage& out_image,
+                                         std::string* error_message,
+                                         bool hide_text) const {
+    return winnerz::RenderPdfPagePreview(
+        mapped_file_.path(), data_, page_idx, scale, clip, out_image,
+        error_message, hide_text);
+}
+
 std::vector<WinOutputIntent> WinPdfDocument::get_document_output_intents() {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
     std::vector<WinOutputIntent> out;

@@ -1611,8 +1611,12 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
             size_t task_idx = 0;
 
             for (const auto& task : tasks) {
-                float bbox_w = task.x1 - task.x0;
-                float bbox_h = task.y1 - task.y0;
+                const float axis_bbox_w = task.x1 - task.x0;
+                const float axis_bbox_h = task.y1 - task.y0;
+                const float layout_w = task.layout_width > 0.0f ? task.layout_width : axis_bbox_w;
+                const float layout_h = task.layout_height > 0.0f ? task.layout_height : axis_bbox_h;
+                float bbox_w = layout_w;
+                float bbox_h = layout_h;
                 size_t cur_task_idx = task_idx++;
                 if (cur_task_idx < page_latex_streams.size() && !page_latex_streams[cur_task_idx].empty()) {
                     page_stream += page_latex_streams[cur_task_idx];
@@ -1655,10 +1659,27 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
                         ascender_ratio = (float)face->ascender / (float)face->units_per_EM;
                     }
                 }
-                float box_h = task.y1 - task.y0;
-                float leading = box_h - fs;
-                float baseline_y_img = task.y0 + (leading > 0 ? leading / 2.0f : 0.0f) + fs * ascender_ratio;
-                if (baseline_y_img > task.y1) baseline_y_img = task.y1;
+                const bool text_rotated = std::abs(task.rotation) >= 0.5f;
+                const float rotation_radians = task.rotation * 3.14159265358979323846f / 180.0f;
+                const float rotation_cos = std::cos(rotation_radians);
+                const float rotation_sin = std::sin(rotation_radians);
+                const float text_center_x = (task.x0 + task.x1) * 0.5f;
+                const float text_center_y = (task.y0 + task.y1) * 0.5f;
+                const float text_origin_x = text_rotated ? 0.0f : task.x0;
+                const float text_origin_y = text_rotated ? 0.0f : task.y0;
+                float leading = layout_h - fs;
+                float baseline_y_img = text_origin_y + (leading > 0 ? leading / 2.0f : 0.0f) + fs * ascender_ratio;
+                if (baseline_y_img > text_origin_y + layout_h) baseline_y_img = text_origin_y + layout_h;
+
+                auto text_to_page = [&](float x, float y) -> std::pair<float, float> {
+                    if (!text_rotated) return {x, y};
+                    const float local_x = x - layout_w * 0.5f;
+                    const float local_y = y - layout_h * 0.5f;
+                    return {
+                        text_center_x + local_x * rotation_cos - local_y * rotation_sin,
+                        text_center_y + local_x * rotation_sin + local_y * rotation_cos
+                    };
+                };
 
                 auto sanitize_commas = [](char* buf) {
                     for (char* p = buf; *p; ++p) {
@@ -1708,9 +1729,9 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
 
                 float cur_y_img = baseline_y_img;
                 for (const auto& line : lines) {
-                    float cur_x_img = task.x0;
+                    float cur_x_img = text_rotated ? 0.0f : task.x0;
                     if (is_rtl_line && line.width < bbox_w) {
-                        cur_x_img = task.x1 - line.width;
+                        cur_x_img = text_rotated ? layout_w - line.width : task.x1 - line.width;
                     }
                     
                     float line_spacing_ratio = spacing_ratio;
@@ -1718,11 +1739,30 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
                         line_spacing_ratio = bbox_w / line.width;
                     }
 
+                    float text_matrix_a = line_spacing_ratio;
+                    float text_matrix_b = 0.0f;
+                    float text_matrix_c = skew;
+                    float text_matrix_d = 1.0f;
+                    if (text_rotated) {
+                        float pdf_dir_x = inv_ctm.a * rotation_cos + inv_ctm.c * rotation_sin;
+                        float pdf_dir_y = inv_ctm.b * rotation_cos + inv_ctm.d * rotation_sin;
+                        const float direction_length = std::sqrt(pdf_dir_x * pdf_dir_x + pdf_dir_y * pdf_dir_y);
+                        if (direction_length > 0.0f) {
+                            pdf_dir_x /= direction_length;
+                            pdf_dir_y /= direction_length;
+                        }
+                        text_matrix_a = line_spacing_ratio * pdf_dir_x;
+                        text_matrix_b = line_spacing_ratio * pdf_dir_y;
+                        text_matrix_c = skew * pdf_dir_x - pdf_dir_y;
+                        text_matrix_d = skew * pdf_dir_y + pdf_dir_x;
+                    }
+
                     for (const auto& g : line.glyphs) {
                         float xi = cur_x_img + g.x_offset * fs_scale;
                         float yi = cur_y_img + g.y_offset * fs_scale;
 
-                        auto [xp, yp] = to_pdf(xi, yi);
+                        auto [page_x, page_y] = text_to_page(xi, yi);
+                        auto [xp, yp] = to_pdf(page_x, page_y);
 
                         std::string g_font = (g.slot && !g.slot->pdf_name.empty()) ? g.slot->pdf_name : (g.font_pdf_name && !g.font_pdf_name->empty() ? *g.font_pdf_name : cur_font_name);
                         if (g_font != active_font_name) {
@@ -1733,8 +1773,9 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
                             active_font_name = g_font;
                         }
 
-                        char tm_buf[128];
-                        snprintf(tm_buf, sizeof(tm_buf), "%.4f 0 %.4f 1 %.3f %.3f Tm\n", line_spacing_ratio, skew, xp, yp);
+                        char tm_buf[160];
+                        snprintf(tm_buf, sizeof(tm_buf), "%.4f %.4f %.4f %.4f %.3f %.3f Tm\n",
+                                 text_matrix_a, text_matrix_b, text_matrix_c, text_matrix_d, xp, yp);
                         sanitize_commas(tm_buf);
                         page_stream += tm_buf;
                         page_stream += create_hex_string_single(g.id) + " Tj\n";

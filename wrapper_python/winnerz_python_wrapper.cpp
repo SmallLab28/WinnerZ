@@ -45,7 +45,10 @@ using json = nlohmann::json;
 #include "preview_pdf.hpp"
 #include "extract_text/extractor_logic.hpp"
 #include "extract_text/pdf_engine.hpp"
+#include "extract_text/paragraph_mode.hpp"
+#include "extract_text/page_layout_mode.hpp"
 #include "extract_text/glyph_ink_geometry.hpp"
+#include "extract_text/scene_visible_geometry.hpp"
 
 #if defined(WINNERZ_USE_PDFIUM_PREVIEW) && WINNERZ_USE_PDFIUM_PREVIEW
 #include "drawing.hpp"
@@ -160,11 +163,7 @@ extern "C" long __isoc23_strtol(const char* nptr, char** endptr, int base) {
     return static_cast<long>(value);
 }
 
-struct ExtractedPage {
-    WinExtract::WinPage page;
-    WinExtract::WinPageGeometry geo;
-    std::vector<WinExtract::WinTextTraceGlyph> text_trace;
-};
+using ExtractedPage = WinExtract::WinExtractedPage;
 
 static std::string Utf8FromCodepoint(int cp) {
     std::string out;
@@ -377,67 +376,6 @@ static void MergeRect(WinExtract::Rect& dst, const WinExtract::Rect& src, bool& 
 }
 
 // Hàm Xóa Văn Bản Trùng Lặp (Loại bỏ Hidden/OCR text đè lên visible text)
-static void RemoveDuplicateText(WinExtract::WinPage& page) {
-    struct CharNode {
-        const WinExtract::WinChar* ch;
-        float x, y, size;
-    };
-    std::vector<CharNode> nodes;
-    
-    for (auto& block : page.blocks) {
-        if (block.type != WinExtract::BlockType::TEXT) continue;
-        for (auto& line : block.lines) {
-            for (auto& ch : line.chars) {
-                if (ch.c == ' ' || ch.is_synthetic) continue;
-                nodes.push_back({&ch, ch.origin.x, ch.origin.y, ch.size});
-            }
-        }
-    }
-
-    std::unordered_set<const WinExtract::WinChar*> duplicates;
-    
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        if (duplicates.count(nodes[i].ch)) continue;
-        for (size_t j = i + 1; j < nodes.size(); ++j) {
-            if (duplicates.count(nodes[j].ch)) continue;
-            if (nodes[i].ch->c != nodes[j].ch->c) continue;
-            
-            float dx = nodes[i].x - nodes[j].x;
-            float dy = nodes[i].y - nodes[j].y;
-            
-            // Xóa chữ nếu trùng khớp tới 10% size
-            if (std::abs(dx) < nodes[i].size * 0.1f && std::abs(dy) < nodes[i].size * 0.1f) {
-                duplicates.insert(nodes[j].ch);
-            }
-        }
-    }
-    
-    if (duplicates.empty()) return;
-    
-    for (auto& block : page.blocks) {
-        if (block.type != WinExtract::BlockType::TEXT) continue;
-        for (auto& line : block.lines) {
-            line.chars.erase(std::remove_if(line.chars.begin(), line.chars.end(), [&](const WinExtract::WinChar& ch) {
-                return duplicates.count(&ch) > 0;
-            }), line.chars.end());
-        }
-        
-        // Xóa những dòng trống hoặc chỉ còn mỗi khoảng trắng thừa
-        block.lines.erase(std::remove_if(block.lines.begin(), block.lines.end(), [](const WinExtract::WinLine& l) {
-            for (const auto& ch : l.chars) {
-                if (ch.c != ' ' && !ch.is_synthetic) return false;
-            }
-            return true;
-        }), block.lines.end());
-    }
-    
-    // Xóa những block trống
-    page.blocks.erase(std::remove_if(page.blocks.begin(), page.blocks.end(), [](const WinExtract::WinBlock& b) {
-        return b.type == WinExtract::BlockType::TEXT && b.lines.empty();
-    }), page.blocks.end());
-}
-
-
 static std::vector<SpanCompat> BuildLineSpans(const WinExtract::WinLine& line) {
     std::vector<SpanCompat> spans;
     spans.reserve(line.chars.size());
@@ -560,251 +498,13 @@ static void ValidatePageIndex(const std::shared_ptr<WinExtract::WinPdfDocument>&
     }
 }
 
-static bool AnnotationAppearancePlacement(const WinExtract::WinPageAnnotation& annotation,
-                                          const WinExtract::WinPageAnnotationAppearance& appearance,
-                                          std::array<float, 6>& placement) {
-    if (!annotation.has_rect || !appearance.has_bbox) return false;
-    const auto& b = appearance.bbox;
-    const auto& m = appearance.matrix;
-    const float xs[4] = {b[0], b[0], b[2], b[2]};
-    const float ys[4] = {b[1], b[3], b[1], b[3]};
-    float min_x = std::numeric_limits<float>::infinity();
-    float min_y = std::numeric_limits<float>::infinity();
-    float max_x = -std::numeric_limits<float>::infinity();
-    float max_y = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < 4; ++i) {
-        const float x = xs[i] * m[0] + ys[i] * m[2] + m[4];
-        const float y = xs[i] * m[1] + ys[i] * m[3] + m[5];
-        if (!std::isfinite(x) || !std::isfinite(y)) return false;
-        min_x = (std::min)(min_x, x);
-        min_y = (std::min)(min_y, y);
-        max_x = (std::max)(max_x, x);
-        max_y = (std::max)(max_y, y);
-    }
-    const float width = max_x - min_x;
-    const float height = max_y - min_y;
-    const float rect_width = annotation.rect.x1 - annotation.rect.x0;
-    const float rect_height = annotation.rect.y1 - annotation.rect.y0;
-    if (!(width > 1.0e-6f) || !(height > 1.0e-6f) ||
-        !(rect_width > 0.0f) || !(rect_height > 0.0f)) return false;
-    const float sx = rect_width / width;
-    const float sy = rect_height / height;
-    placement = {sx, 0.0f, 0.0f, sy, annotation.rect.x0 - min_x * sx,
-                 annotation.rect.y0 - min_y * sy};
-    for (float value : placement) if (!std::isfinite(value)) return false;
-    return true;
-}
-
-static int AnnotationAppearanceModeIndex(const std::string& mode) {
-    if (mode == "normal") return 0;
-    if (mode == "rollover") return 1;
-    if (mode == "down") return 2;
-    throw std::runtime_error("appearance_mode must be 'normal', 'rollover', or 'down'");
-}
-
-static ExtractedPage ExtractTextPage(const std::shared_ptr<WinExtract::WinPdfDocument>& doc,
-                                     int page_index,
-                                     bool sort_output = false,
-                                     const std::string& appearance_mode = "normal") {
-    const int requested_appearance_index = AnnotationAppearanceModeIndex(appearance_mode);
-    ValidatePageIndex(doc, page_index);
-
-    std::vector<uint8_t> stream = doc->get_page_content_with_sources(page_index);
-    WinExtract::WinFontUnicodeMap font_unicode_map = doc->get_page_font_unicode_map(page_index);
-    WinExtract::WinFontWidthMap font_width_map = doc->get_page_font_width_map(page_index);
-    WinExtract::WinFontCodeBytesMap font_code_bytes_map = doc->get_page_font_code_bytes_map(page_index);
-    WinExtract::WinFontCodeSpaceMap font_codespace_map = doc->get_page_font_codespace_map(page_index);
-    WinExtract::WinFontMatrixMap font_matrix_map = doc->get_page_font_matrix_map(page_index);
-    WinExtract::WinFontVerticalMetricsMap font_vertical_metrics_map = doc->get_page_font_vertical_metrics_map(page_index);
-    WinExtract::WinFontW2Map font_w2_map = doc->get_page_font_w2_map(page_index);
-    WinExtract::WinColorSpaceMap color_space_map = doc->get_page_color_space_map(page_index);
-    WinExtract::WinExtGStateMap ext_gstate_map = doc->get_page_ext_gstate_map(page_index);
-    WinExtract::WinPagePaintResourceMap shading_map = doc->get_page_shading_map(page_index);
-    WinExtract::WinPagePaintResourceMap pattern_map = doc->get_page_pattern_map(page_index);
-    WinExtract::WinType3CharProcMap type3_charproc_map = doc->get_page_type3_charprocs_map(page_index);
-    std::shared_ptr<const WinExtract::WinFormXObjectMap> form_xobject_map = doc->get_page_form_xobject_map(page_index);
-    std::shared_ptr<const WinExtract::WinImageXObjectMap> image_xobject_map = doc->get_page_image_xobject_map(page_index);
-    WinExtract::WinPageGeometry geo = doc->get_page_geometry(page_index);
-    const std::vector<WinExtract::WinPageAnnotation> annotations = doc->get_page_annotations(page_index);
-
-    WinExtract::WinTextExtractor dev;
-    dev.collect_styles = true; 
-    dev.begin_page(geo.mediabox.x1 - geo.mediabox.x0, geo.mediabox.y1 - geo.mediabox.y0);
-
-    WinExtract::WinPdfInterpreter::run(
-        stream,
-        dev,
-        font_unicode_map,
-        font_width_map,
-        font_code_bytes_map,
-        font_codespace_map,
-        font_matrix_map,
-        font_vertical_metrics_map,
-        font_w2_map,
-        color_space_map,
-        form_xobject_map,
-        image_xobject_map,
-        nullptr,
-        0,
-        &geo.mediabox,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        &ext_gstate_map
-        , nullptr,
-        nullptr,
-        -1,
-        &shading_map,
-        &pattern_map,
-        &type3_charproc_map
-    );
-
-    ExtractedPage extracted;
-    extracted.text_trace = dev.text_trace();
-    extracted.page = dev.finish_page();
-
-    int annotation_paint_order = 0;
-    for (const auto& scene_item : extracted.page.scene) annotation_paint_order = (std::max)(annotation_paint_order, scene_item.paint_order + 1);
-    for (const auto& annotation : annotations) {
-        const WinExtract::WinPageAnnotationAppearance* selected_appearance =
-            &annotation.appearances[static_cast<size_t>(requested_appearance_index)];
-        bool appearance_mode_fallback = false;
-        if (requested_appearance_index != 0 && !selected_appearance->present) {
-            selected_appearance = &annotation.appearances[0];
-            appearance_mode_fallback = selected_appearance->present;
-        }
-        WinExtract::WinPageSceneItem item;
-        item.type = WinExtract::WinSceneItemType::ANNOTATION;
-        item.paint_order = annotation_paint_order++;
-        item.annotation_obj_id = annotation.object_id;
-        item.appearance_obj_id = selected_appearance->object_id;
-        item.appearance_mode = (selected_appearance->present || selected_appearance->object_id > 0)
-            ? selected_appearance->mode : std::string();
-        item.appearance_mode_requested = appearance_mode;
-        item.appearance_mode_fallback = appearance_mode_fallback;
-        item.appearance_raw_dictionary = selected_appearance->raw_dictionary;
-        item.appearance_resources_dictionary = selected_appearance->resources_dictionary;
-        item.appearance_decoded_stream = selected_appearance->decoded_stream;
-        item.appearance_bbox = selected_appearance->bbox;
-        item.appearance_matrix = selected_appearance->matrix;
-        item.has_appearance_bbox = selected_appearance->has_bbox;
-        item.has_appearance_matrix = selected_appearance->has_matrix;
-        item.appearance_stream_decoded = selected_appearance->stream_decoded;
-        item.annotation_subtype = annotation.subtype;
-        item.annotation_contents_raw = annotation.contents_raw;
-        item.annotation_flags = annotation.flags;
-        item.annotation_struct_parent_key = annotation.struct_parent_key;
-        item.annotation_structure_object_id = annotation.structure_object_id;
-        item.annotation_structure_parent_object_id = annotation.structure_parent_object_id;
-        item.annotation_structure_reading_order = annotation.structure_reading_order;
-        item.annotation_structure_role = annotation.structure_role;
-        item.annotation_structure_path = annotation.structure_path;
-        item.annotation_actual_text = annotation.actual_text;
-        item.raw_dictionary = annotation.raw_dictionary;
-        item.resource_kind = "page_annotation";
-        if (annotation.has_rect) { item.bbox = annotation.rect; item.has_bbox = true; }
-
-        WinExtract::WinPage appearance_page;
-        std::vector<WinExtract::WinTextTraceGlyph> appearance_trace;
-        bool appearance_invoked = false;
-        if (selected_appearance->object_id > 0 || selected_appearance->state_unresolved) {
-            std::array<float, 6> placement{};
-            std::string failure;
-            if (selected_appearance->state_unresolved) {
-                failure = "The selected appearance state dictionary has no unique stream matching the annotation's /AS value.";
-            } else if (!selected_appearance->stream_decoded || selected_appearance->decoded_stream.empty()) {
-                failure = "The selected appearance stream is unavailable or could not be decoded.";
-            } else if (!AnnotationAppearancePlacement(annotation, *selected_appearance, placement)) {
-                failure = "The annotation rectangle and appearance BBox are missing or degenerate.";
-            } else if (!form_xobject_map ||
-                       form_xobject_map->find(selected_appearance->resource_name) == form_xobject_map->end()) {
-                failure = "The annotation appearance Form XObject could not be added to the page resource map.";
-            } else {
-                char matrix_text[256];
-                std::snprintf(matrix_text, sizeof(matrix_text),
-                              "%.9g %.9g %.9g %.9g %.9g %.9g cm\n",
-                              placement[0], placement[1], placement[2], placement[3], placement[4], placement[5]);
-                std::string invocation = "q\n";
-                invocation += matrix_text;
-                invocation += "/" + selected_appearance->resource_name + " Do\nQ\n";
-                const std::vector<uint8_t> invocation_stream(invocation.begin(), invocation.end());
-
-                WinExtract::WinTextExtractor appearance_dev;
-                appearance_dev.collect_styles = true;
-                appearance_dev.begin_page(geo.mediabox.x1 - geo.mediabox.x0,
-                                          geo.mediabox.y1 - geo.mediabox.y0);
-                WinExtract::WinPdfInterpreter::run(
-                    invocation_stream, appearance_dev, font_unicode_map, font_width_map,
-                    font_code_bytes_map, font_codespace_map, font_matrix_map,
-                    font_vertical_metrics_map, font_w2_map, color_space_map,
-                    form_xobject_map, image_xobject_map,
-                    nullptr, 0, &geo.mediabox, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                    nullptr, &ext_gstate_map, nullptr, nullptr, selected_appearance->object_id,
-                    &shading_map, &pattern_map, &type3_charproc_map);
-                appearance_trace = appearance_dev.text_trace();
-                appearance_page = appearance_dev.finish_page();
-                appearance_invoked = true;
-                item.appearance_interpreted = true;
-            }
-
-            if (!failure.empty()) {
-                WinExtract::WinSceneOperatorDiagnostic diagnostic;
-                diagnostic.code = "annotation_appearance_not_interpreted";
-                diagnostic.operator_name = "Annots";
-                diagnostic.message = failure;
-                diagnostic.resource_name = selected_appearance->mode;
-                diagnostic.source_content_obj_id = annotation.object_id;
-                extracted.page.scene_operator_diagnostics.push_back(std::move(diagnostic));
-            }
-        }
-
-        extracted.page.scene.push_back(std::move(item));
-        if (appearance_invoked) {
-            const int trace_offset = static_cast<int>(extracted.text_trace.size());
-            const int scene_order_base = annotation_paint_order;
-            int nested_order_count = 0;
-            for (auto& trace : appearance_trace) {
-                trace.paint_order += scene_order_base;
-                extracted.text_trace.push_back(std::move(trace));
-            }
-            for (auto& child_item : appearance_page.scene) {
-                if (child_item.text_trace_index >= 0) child_item.text_trace_index += trace_offset;
-                if (child_item.paint_order >= 0) {
-                    child_item.paint_order += scene_order_base;
-                    nested_order_count = (std::max)(nested_order_count, child_item.paint_order - scene_order_base + 1);
-                }
-                extracted.page.scene.push_back(std::move(child_item));
-            }
-            annotation_paint_order += nested_order_count;
-            if (!appearance_page.scene_operator_diagnostics.empty()) {
-                WinExtract::WinSceneOperatorDiagnostic diagnostic;
-                diagnostic.code = "annotation_appearance_partial";
-                diagnostic.operator_name = "Annots";
-                diagnostic.message = "The appearance stream was interpreted, but it contains operators or nested resources that WinnerZ could not fully resolve; see the accompanying scene diagnostics.";
-                diagnostic.resource_name = selected_appearance->mode;
-                diagnostic.source_content_obj_id = selected_appearance->object_id;
-                extracted.page.scene_operator_diagnostics.push_back(std::move(diagnostic));
-                for (auto& nested_diagnostic : appearance_page.scene_operator_diagnostics) {
-                    if (nested_diagnostic.source_content_obj_id < 0)
-                        nested_diagnostic.source_content_obj_id = selected_appearance->object_id;
-                    if (nested_diagnostic.resource_name.empty())
-                        nested_diagnostic.resource_name = selected_appearance->mode;
-                    extracted.page.scene_operator_diagnostics.push_back(std::move(nested_diagnostic));
-                }
-            }
-        }
-    }
-    
-    // Xóa bỏ toàn bộ lớp chữ ẩn trùng lặp
-    RemoveDuplicateText(extracted.page);
-    
-    extracted.geo = geo;
-
-    return extracted;
+static ExtractedPage ExtractTextPage(
+    const std::shared_ptr<WinExtract::WinPdfDocument>& doc,
+    int page_index,
+    bool /*sort_output*/ = false,
+    const std::string& appearance_mode = "normal",
+    bool include_trace_ink_geometry = false) {
+    return doc->get_page_scene_data(page_index, appearance_mode, include_trace_ink_geometry);
 }
 
 static py::list ScenePathToPyList(const std::vector<WinExtract::WinScenePathSegment>& path) {
@@ -832,41 +532,9 @@ static py::list SceneClipPathsToPyList(const std::vector<WinExtract::WinSceneCli
 }
 
 static py::list TextTraceToPyList(
-    const std::shared_ptr<WinExtract::WinPdfDocument>& doc,
     int page_index,
-    const std::vector<WinExtract::WinTextTraceGlyph>& trace,
-    const WinExtract::WinPageGeometry& geo) {
+    const std::vector<WinExtract::WinTextTraceGlyph>& trace) {
     py::list out;
-    const wz_matrix page_matrix = ComputePageCTM(geo);
-    const auto font_ids = doc->get_page_font_name_to_id(page_index);
-    const std::array<float, 6> page_matrix_array = {page_matrix.a, page_matrix.b, page_matrix.c,
-                                                     page_matrix.d, page_matrix.e, page_matrix.f};
-    const auto page_bounds = wz_transform_rect(
-        {geo.cropbox.x0, geo.cropbox.y0, geo.cropbox.x1, geo.cropbox.y1}, page_matrix);
-    std::vector<int> trace_font_ids(trace.size(), -1);
-    std::vector<WinExtract::WinGlyphIdentity> trace_identities(trace.size());
-    std::unordered_map<int, std::vector<uint32_t>> requested_glyphs;
-    for (size_t i = 0; i < trace.size(); ++i) {
-        const auto& glyph = trace[i];
-        auto fit = font_ids.find(glyph.font_resource);
-        if (fit == font_ids.end() && !glyph.font_resource.empty() && glyph.font_resource.front() == '/')
-            fit = font_ids.find(glyph.font_resource.substr(1));
-        if (fit == font_ids.end()) continue;
-        trace_font_ids[i] = fit->second;
-        trace_identities[i] = doc->resolve_glyph_identity(fit->second, glyph.pdf_char_code);
-        if (trace_identities[i].gid >= 0)
-            requested_glyphs[fit->second].push_back(static_cast<uint32_t>(trace_identities[i].gid));
-    }
-    std::unordered_map<uint64_t, WinExtract::WinGlyphMetric> metrics_by_font_gid;
-    for (auto& entry : requested_glyphs) {
-        auto& ids = entry.second;
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        for (const auto& metric : doc->get_glyph_metrics(entry.first, ids)) {
-            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(entry.first)) << 32) | metric.glyph_id;
-            metrics_by_font_gid.emplace(key, metric);
-        }
-    }
     int trace_index = 0;
     for (const auto& glyph : trace) {
         py::dict item;
@@ -878,19 +546,10 @@ static py::list TextTraceToPyList(
         item["pdf_char_code"] = glyph.pdf_char_code;
         item["font_resource"] = glyph.font_resource;
         item["font_name"] = glyph.font_name;
-        item["font_obj_id"] = -1;
-        item["cid"] = py::none();
-        item["gid"] = py::none();
-        const int font_obj_id = trace_font_ids[static_cast<size_t>(trace_index)];
-        if (font_obj_id > 0) {
-            item["font_obj_id"] = font_obj_id;
-            const auto& ids = trace_identities[static_cast<size_t>(trace_index)];
-            if (ids.cid >= 0) item["cid"] = ids.cid;
-            if (ids.gid >= 0) item["gid"] = ids.gid;
-            item["is_composite_font"] = ids.composite_font;
-        } else {
-            item["is_composite_font"] = false;
-        }
+        item["font_obj_id"] = glyph.font_obj_id > 0 ? py::cast(glyph.font_obj_id) : py::cast(-1);
+        item["cid"] = glyph.resolved_cid >= 0 ? py::cast(glyph.resolved_cid) : py::none();
+        item["gid"] = glyph.resolved_gid >= 0 ? py::cast(glyph.resolved_gid) : py::none();
+        item["is_composite_font"] = glyph.composite_font;
 
         py::list unicode;
         std::string unicode_text;
@@ -917,44 +576,25 @@ static py::list TextTraceToPyList(
                 glyph.quad.ul, glyph.quad.ur, glyph.quad.lr, glyph.quad.ll};
             py::list quad_pdf;
             py::list quad_page;
-            for (const auto& point : q) {
-                quad_pdf.append(py::make_tuple(point.x, point.y));
-                const auto p = wz_transform_point(point.x, point.y, page_matrix);
-                quad_page.append(py::make_tuple(p[0], p[1]));
+            for (size_t i = 0; i < q.size(); ++i) {
+                quad_pdf.append(py::make_tuple(q[i].x, q[i].y));
+                quad_page.append(py::make_tuple(glyph.quad_page[i].x, glyph.quad_page[i].y));
             }
             item["quad_pdf"] = quad_pdf;
             item["quad_page"] = quad_page;
             item["bbox_pdf"] = py::make_tuple(glyph.quad_bbox.x0, glyph.quad_bbox.y0,
                                                 glyph.quad_bbox.x1, glyph.quad_bbox.y1);
-            float px0 = std::numeric_limits<float>::infinity();
-            float py0 = std::numeric_limits<float>::infinity();
-            float px1 = -std::numeric_limits<float>::infinity();
-            float py1 = -std::numeric_limits<float>::infinity();
-            for (const auto& point : q) {
-                const auto p = wz_transform_point(point.x, point.y, page_matrix);
-                px0 = (std::min)(px0, p[0]); py0 = (std::min)(py0, p[1]);
-                px1 = (std::max)(px1, p[0]); py1 = (std::max)(py1, p[1]);
-            }
-            const std::array<float, 4> bbox_page = {px0, py0, px1, py1};
-            item["bbox_page"] = py::make_tuple(bbox_page[0], bbox_page[1], bbox_page[2], bbox_page[3]);
+            item["bbox_page"] = py::make_tuple(glyph.bbox_page.x0, glyph.bbox_page.y0,
+                                                 glyph.bbox_page.x1, glyph.bbox_page.y1);
             item["baseline_pdf"] = py::make_tuple(
                 py::make_tuple(glyph.glyph_matrix[4], glyph.glyph_matrix[5]),
                 py::make_tuple(glyph.baseline_end.x, glyph.baseline_end.y));
-            const auto baseline_start_page = wz_transform_point(glyph.glyph_matrix[4], glyph.glyph_matrix[5], page_matrix);
-            const auto baseline_end_page = wz_transform_point(glyph.baseline_end.x, glyph.baseline_end.y, page_matrix);
             item["baseline_page"] = py::make_tuple(
-                py::make_tuple(baseline_start_page[0], baseline_start_page[1]),
-                py::make_tuple(baseline_end_page[0], baseline_end_page[1]));
-            const auto dir_origin = wz_transform_point(0.0f, 0.0f, page_matrix);
-            const auto dir_point = wz_transform_point(glyph.direction.x, glyph.direction.y, page_matrix);
-            float dx = dir_point[0] - dir_origin[0];
-            float dy = dir_point[1] - dir_origin[1];
-            const float dlen = std::hypot(dx, dy);
-            if (dlen > 0.0001f) { dx /= dlen; dy /= dlen; }
+                py::make_tuple(glyph.baseline_start_page.x, glyph.baseline_start_page.y),
+                py::make_tuple(glyph.baseline_end_page.x, glyph.baseline_end_page.y));
             item["direction_pdf"] = py::make_tuple(glyph.direction.x, glyph.direction.y);
-            item["direction_page"] = py::make_tuple(dx, dy);
-            const auto advance_point = wz_transform_point(glyph.advance_x, glyph.advance_y, page_matrix);
-            item["advance_page"] = py::make_tuple(advance_point[0] - dir_origin[0], advance_point[1] - dir_origin[1]);
+            item["direction_page"] = py::make_tuple(glyph.direction_page.x, glyph.direction_page.y);
+            item["advance_page"] = py::make_tuple(glyph.advance_page.x, glyph.advance_page.y);
         } else {
             item["quad_pdf"] = py::none(); item["quad_page"] = py::none();
             item["bbox_pdf"] = py::none(); item["bbox_page"] = py::none();
@@ -968,25 +608,15 @@ static py::list TextTraceToPyList(
         item["text_rise"] = glyph.text_rise;
         item["writing_mode"] = glyph.writing_mode;
         item["text_render_mode"] = glyph.text_render_mode;
-        WinExtract::GlyphInkGeometry ink_geometry;
-        if (font_obj_id > 0 && trace_identities[static_cast<size_t>(trace_index)].gid >= 0) {
-            const uint64_t metric_key = (static_cast<uint64_t>(static_cast<uint32_t>(font_obj_id)) << 32) |
-                static_cast<uint32_t>(trace_identities[static_cast<size_t>(trace_index)].gid);
-            const auto metric = metrics_by_font_gid.find(metric_key);
-            if (metric != metrics_by_font_gid.end()) {
-                ink_geometry = WinExtract::compute_glyph_ink_geometry(
-                    glyph, metric->second, page_matrix_array, page_bounds);
-            }
-        }
-        item["ink_bbox_page"] = ink_geometry.has_ink_bbox
-            ? py::cast(ink_geometry.ink_bbox_page) : py::none();
-        item["visible_ink_bbox_page"] = ink_geometry.has_visible_ink_bbox
-            ? py::cast(ink_geometry.visible_ink_bbox_page) : py::none();
-        item["ink_bbox_confidence"] = ink_geometry.confidence;
-        item["visible_ink_bbox_confidence"] = ink_geometry.visible_confidence;
-        item["ink_bbox_is_exact"] = ink_geometry.ink_bbox_is_exact;
-        item["visible_ink_bbox_is_exact"] = ink_geometry.visible_ink_bbox_is_exact;
-        item["ink_bbox_source"] = ink_geometry.source;
+        item["ink_bbox_page"] = glyph.has_scene_ink_bbox
+            ? py::cast(glyph.scene_ink_bbox_page) : py::none();
+        item["visible_ink_bbox_page"] = glyph.has_scene_visible_ink_bbox
+            ? py::cast(glyph.scene_visible_ink_bbox_page) : py::none();
+        item["ink_bbox_confidence"] = glyph.scene_ink_bbox_confidence;
+        item["visible_ink_bbox_confidence"] = glyph.scene_visible_ink_bbox_confidence;
+        item["ink_bbox_is_exact"] = glyph.scene_ink_bbox_is_exact;
+        item["visible_ink_bbox_is_exact"] = glyph.scene_visible_ink_bbox_is_exact;
+        item["ink_bbox_source"] = glyph.scene_ink_bbox_source;
         item["rendering_intent"] = glyph.rendering_intent;
         item["flatness_tolerance"] = glyph.flatness_tolerance;
         item["fill_color"] = glyph.fill_color;
@@ -1036,11 +666,11 @@ static py::list TextTraceToPyList(
         item["optional_content_obj_id"] = glyph.optional_content_obj_id > 0 ? py::cast(glyph.optional_content_obj_id) : py::none();
         item["optional_content_dictionary"] = glyph.optional_content_dictionary.empty() ? py::none() : py::cast(glyph.optional_content_dictionary);
         py::list tj_adjustments;
-        for (float raw_adjustment : glyph.tj_adjustments_before) {
+        for (size_t i = 0; i < glyph.tj_adjustments_before.size(); ++i) {
             py::dict adjustment;
-            const float scale = glyph.writing_mode == 0 ? glyph.horizontal_scaling / 100.0f : 1.0f;
-            adjustment["pdf_operand"] = raw_adjustment;
-            adjustment["advance"] = -raw_adjustment * glyph.font_size * 0.001f * scale;
+            adjustment["pdf_operand"] = glyph.tj_adjustments_before[i];
+            adjustment["advance"] = i < glyph.tj_adjustment_advances.size()
+                ? glyph.tj_adjustment_advances[i] : 0.0f;
             tj_adjustments.append(adjustment);
         }
         item["tj_adjustments_before"] = tj_adjustments;
@@ -1070,82 +700,6 @@ static py::dict PageGeometryToPyDict(const WinExtract::WinPageGeometry& geo) {
     out["width_points"] = std::max(0.0f, bounds[2] - bounds[0]) * geo.user_unit;
     out["height_points"] = std::max(0.0f, bounds[3] - bounds[1]) * geo.user_unit;
     return out;
-}
-
-static void AttachType3SceneInkGeometry(
-    py::list& trace, const WinExtract::WinPage& page, const WinExtract::WinPageGeometry& geo) {
-    struct Bounds { bool has = false; std::array<float, 4> bbox = {0, 0, 0, 0}; };
-    std::vector<Bounds> ink(trace.size()), visible(trace.size());
-    const wz_matrix pm = ComputePageCTM(geo);
-    const std::array<float, 6> page_matrix = {pm.a, pm.b, pm.c, pm.d, pm.e, pm.f};
-    const auto page_bounds = wz_transform_rect(
-        {geo.cropbox.x0, geo.cropbox.y0, geo.cropbox.x1, geo.cropbox.y1}, pm);
-    auto merge = [](Bounds& target, const std::array<float, 4>& box) {
-        if (!target.has) { target.bbox = box; target.has = true; return; }
-        target.bbox[0] = (std::min)(target.bbox[0], box[0]);
-        target.bbox[1] = (std::min)(target.bbox[1], box[1]);
-        target.bbox[2] = (std::max)(target.bbox[2], box[2]);
-        target.bbox[3] = (std::max)(target.bbox[3], box[3]);
-    };
-    for (const auto& scene_item : page.scene) {
-        const int index = scene_item.text_trace_index;
-        if (index < 0 || static_cast<size_t>(index) >= trace.size() ||
-            scene_item.type == WinExtract::WinSceneItemType::TEXT_GLYPH || !scene_item.has_bbox) continue;
-        std::array<float, 4> box = WinExtract::ink_transform_rect(
-            {scene_item.bbox.x0, scene_item.bbox.y0, scene_item.bbox.x1, scene_item.bbox.y1}, page_matrix);
-        if (scene_item.type == WinExtract::WinSceneItemType::VECTOR_PATH && scene_item.stroke && scene_item.has_line_width) {
-            const float pad = std::max(0.0f, scene_item.line_width) * 0.5f *
-                WinExtract::ink_max_scale(scene_item.path_source_ctm) *
-                WinExtract::ink_max_scale(page_matrix) * (std::max)(1.0f, scene_item.miter_limit);
-            box[0] -= pad; box[1] -= pad; box[2] += pad; box[3] += pad;
-        }
-        merge(ink[static_cast<size_t>(index)], box);
-        bool intersects = true;
-        std::array<float, 4> visible_box = WinExtract::ink_intersect_rect(box, page_bounds, intersects);
-        if (!intersects) continue;
-        if (scene_item.has_clip_box) {
-            visible_box = WinExtract::ink_intersect_rect(visible_box, WinExtract::ink_transform_rect(
-                {scene_item.clip_box.x0, scene_item.clip_box.y0, scene_item.clip_box.x1, scene_item.clip_box.y1},
-                page_matrix), intersects);
-            if (!intersects) continue;
-        }
-        for (const auto& clip : scene_item.clip_paths) {
-            float x0 = (std::numeric_limits<float>::infinity)();
-            float y0 = (std::numeric_limits<float>::infinity)();
-            float x1 = -(std::numeric_limits<float>::infinity)();
-            float y1 = -(std::numeric_limits<float>::infinity)();
-            bool has_point = false;
-            for (const auto& segment : clip.path) for (const auto& point : segment.points) {
-                x0 = (std::min)(x0, point.x); y0 = (std::min)(y0, point.y);
-                x1 = (std::max)(x1, point.x); y1 = (std::max)(y1, point.y); has_point = true;
-            }
-            if (has_point) {
-                visible_box = WinExtract::ink_intersect_rect(visible_box,
-                    WinExtract::ink_transform_rect({x0, y0, x1, y1}, page_matrix), intersects);
-                if (!intersects) break;
-            }
-        }
-        if (intersects) merge(visible[static_cast<size_t>(index)], visible_box);
-    }
-    for (size_t i = 0; i < ink.size(); ++i) {
-        if (!ink[i].has) continue;
-        py::dict glyph = trace[i].cast<py::dict>();
-        if (py::str(glyph["ink_bbox_source"]).cast<std::string>() != "unavailable") continue;
-        glyph["ink_bbox_page"] = py::cast(ink[i].bbox);
-        glyph["ink_bbox_confidence"] = "estimated";
-        glyph["ink_bbox_is_exact"] = false;
-        glyph["ink_bbox_source"] = "type3_scene_paths";
-        if (visible[i].has) {
-            glyph["visible_ink_bbox_page"] = py::cast(visible[i].bbox);
-            glyph["visible_ink_bbox_confidence"] = "estimated";
-            glyph["visible_ink_bbox_is_exact"] = false;
-        } else {
-            glyph["visible_ink_bbox_page"] = py::none();
-            glyph["visible_ink_bbox_confidence"] = "clipped_out";
-            glyph["visible_ink_bbox_is_exact"] = false;
-        }
-        trace[i] = std::move(glyph);
-    }
 }
 
 static py::dict PageSceneToPyDict(
@@ -1256,8 +810,7 @@ static py::dict PageSceneToPyDict(
     }
     out["structure_marks"] = std::move(structure_marks);
 
-    py::list trace = TextTraceToPyList(doc, page_index, extracted.text_trace, extracted.geo);
-    AttachType3SceneInkGeometry(trace, extracted.page, extracted.geo);
+    py::list trace = TextTraceToPyList(page_index, extracted.text_trace);
     py::list items;
     for (const auto& scene_item : extracted.page.scene) {
         py::dict item;
@@ -1326,6 +879,14 @@ static py::dict PageSceneToPyDict(
                                                scene_item.clip_box.x1, scene_item.clip_box.y1);
         } else {
             item["clip_box"] = py::none();
+        }
+
+        if (scene_item.type != WinExtract::WinSceneItemType::TEXT_GLYPH) {
+            item["visible_bbox_page"] = scene_item.has_visible_bbox_page
+                ? py::cast(scene_item.visible_bbox_page) : py::none();
+            item["visible_bbox_confidence"] = scene_item.visible_bbox_confidence;
+            item["visible_bbox_is_exact"] = scene_item.visible_bbox_is_exact;
+            item["visible_bbox_source"] = scene_item.visible_bbox_source;
         }
 
         switch (scene_item.type) {
@@ -2052,16 +1613,35 @@ static std::string ExtractTextPlain(const std::shared_ptr<WinExtract::WinPdfDocu
     return text_out;
 }
 
+static py::dict PreviewImageToPyDict(const winnerz::PreviewImage& preview) {
+    py::dict out;
+    out["width"] = preview.width;
+    out["height"] = preview.height;
+    out["channels"] = preview.channels;
+    out["stride"] = preview.stride;
+    out["samples"] = py::bytes(
+        reinterpret_cast<const char*>(preview.rgba.data()),
+        static_cast<py::ssize_t>(preview.rgba.size()));
+    out["page_width_points"] = preview.page_width_points;
+    out["page_height_points"] = preview.page_height_points;
+    out["scale"] = preview.scale;
+    out["rendered_bounds_points"] = preview.rendered_bounds_points;
+    out["has_rendered_bounds"] = preview.has_rendered_bounds;
+    out["rotation_degrees"] = preview.rotation_degrees;
+    out["background_rgba"] = preview.background_rgba;
+    out["alpha_is_opaque"] = preview.alpha_is_opaque;
+    out["hide_text_requested"] = preview.hide_text_requested;
+    out["page_text_hidden"] = preview.page_text_hidden;
+    out["annotations_rendered"] = preview.annotations_rendered;
+    return out;
+}
+
 static py::dict RenderPageToBytes(
-    const std::string& pdf_path,
-    const std::vector<uint8_t>& mem_data,
+    const std::shared_ptr<WinExtract::WinPdfDocument>& doc,
     int page_index,
     float scale,
-    py::object clip_obj) {
-    if (scale <= 0.0f) {
-        throw std::runtime_error("scale must be > 0");
-    }
-
+    py::object clip_obj,
+    bool hide_text = false) {
     std::array<float, 4> clip = {0, 0, 0, 0};
     const std::array<float, 4>* clip_ptr = nullptr;
     if (!clip_obj.is_none()) {
@@ -2071,19 +1651,11 @@ static py::dict RenderPageToBytes(
 
     winnerz::PreviewImage preview;
     std::string error_message;
-    if (!winnerz::RenderPdfPagePreview(pdf_path, mem_data, page_index, scale, clip_ptr, preview, &error_message)) {
+    if (!doc || !doc->render_page_preview(page_index, scale, clip_ptr, preview, &error_message, hide_text)) {
         throw std::runtime_error("render_page_to_bytes failed: " + error_message);
     }
 
-    py::dict out;
-    out["width"] = preview.width;
-    out["height"] = preview.height;
-    out["channels"] = preview.channels;
-    out["stride"] = preview.stride;
-    out["samples"] = py::bytes(
-        reinterpret_cast<const char*>(preview.rgba.data()),
-        static_cast<py::ssize_t>(preview.rgba.size()));
-    return out;
+    return PreviewImageToPyDict(preview);
 }
 
 static py::list ExtractDrawingsToPyList(
@@ -2414,6 +1986,30 @@ PYBIND11_MODULE(winnerz_core, m) {
              },
              py::arg("page_index") = 0,
              py::arg("sort") = false)
+        .def("get_paragraphs_json",
+             [](PyWinDocument& self, int page_index, bool sort) {
+                 py::gil_scoped_release release;
+                 return self.doc->get_page_paragraphs_json(page_index, sort);
+             },
+             py::arg("page_index") = 0,
+             py::arg("sort") = false,
+             "Infer multi-line paragraph candidates in the native extraction core.")
+        .def("get_page_layout_json",
+             [](PyWinDocument& self, int page_index, bool sort) {
+                 py::gil_scoped_release release;
+                 return self.doc->get_page_layout_json(page_index, sort);
+             },
+             py::arg("page_index") = 0,
+             py::arg("sort") = false,
+             "Build the page layout hierarchy in the native core.")
+        .def("get_paragraphs_with_layout_json",
+             [](PyWinDocument& self, int page_index, bool sort) {
+                 py::gil_scoped_release release;
+                 return self.doc->get_page_paragraphs_with_layout_json(page_index, sort);
+             },
+             py::arg("page_index") = 0,
+             py::arg("sort") = false,
+             "Build paragraphs and attach layout relationships in the native core.")
         .def("get_rawdict",
              [](PyWinDocument& self, int page_index, bool sort) {
                  ExtractedPage extracted;
@@ -2431,9 +2027,9 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, false);
+                     extracted = ExtractTextPage(self.doc, page_index, false, "normal", true);
                  }
-                 return TextTraceToPyList(self.doc, page_index, extracted.text_trace, extracted.geo);
+                 return TextTraceToPyList(page_index, extracted.text_trace);
              },
              py::arg("page_index") = 0,
              "Return source-level glyph placements and PDF text-state values.")
@@ -2442,13 +2038,49 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, false, appearance_mode);
+                     extracted = ExtractTextPage(self.doc, page_index, false, appearance_mode, true);
                  }
                  return PageSceneToPyDict(self.doc, page_index, extracted);
              },
              py::arg("page_index") = 0,
              py::arg("appearance_mode") = "normal",
              "Return the page scene using the requested annotation appearance mode: normal, rollover, or down.")
+        .def("get_page_scene_rendered",
+             [](PyWinDocument& self, int page_index, float scale, py::object clip_obj,
+                const std::string& appearance_mode) {
+                 std::array<float, 4> clip = {0, 0, 0, 0};
+                 const std::array<float, 4>* clip_ptr = nullptr;
+                 if (!clip_obj.is_none()) {
+                     if (py::hasattr(clip_obj, "as_tuple"))
+                         clip_obj = clip_obj.attr("as_tuple")();
+                     clip = clip_obj.cast<std::array<float, 4>>();
+                     clip_ptr = &clip;
+                 }
+                 WinExtract::WinPageSceneRenderedData rendered;
+                 std::string error_message;
+                 {
+                     py::gil_scoped_release release;
+                     if (!self.doc->get_page_scene_rendered_data(
+                             page_index, scale, clip_ptr, rendered, &error_message, appearance_mode))
+                         throw std::runtime_error("get_page_scene_rendered failed: " + error_message);
+                 }
+                 py::dict out;
+                 out["render_scope"] = rendered.render_scope;
+                 out["renderer"] = rendered.renderer;
+                 out["hide_text_requested"] = rendered.raster.hide_text_requested;
+                 out["text_hide_scope"] = rendered.text_hide_scope;
+                 out["background_rgb"] = py::make_tuple(
+                     rendered.raster.background_rgba[0], rendered.raster.background_rgba[1],
+                     rendered.raster.background_rgba[2]);
+                 out["scene"] = PageSceneToPyDict(self.doc, page_index, rendered.extracted);
+                 out["raster"] = PreviewImageToPyDict(rendered.raster);
+                 return out;
+             },
+             py::arg("page_index") = 0,
+             py::arg("scale") = 1.0f,
+             py::arg("clip") = py::none(),
+             py::arg("appearance_mode") = "normal",
+             "Return page scene data and its page-wide graphics composite from the native core.")
         .def("get_page_geometry",
              [](PyWinDocument& self, int page_index) {
                  ValidatePageIndex(self.doc, page_index);
@@ -2977,6 +2609,9 @@ PYBIND11_MODULE(winnerz_core, m) {
                              task.italic = task_item.value("italic", false);
                              task.multiline = task_item.value("multiline", false);
                              task.font_family = task_item.value("font_family", "");
+                              task.rotation = task_item.value("rotation", 0.0f);
+                              task.layout_width = task_item.value("layout_width", 0.0f);
+                              task.layout_height = task_item.value("layout_height", 0.0f);
                              tasks.push_back(task);
                          }
                          pages_tasks[page_index] = tasks;
@@ -3043,6 +2678,9 @@ PYBIND11_MODULE(winnerz_core, m) {
                              task.italic = task_item.value("italic", false);
                              task.multiline = task_item.value("multiline", false);
                              task.font_family = task_item.value("font_family", "");
+                              task.rotation = task_item.value("rotation", 0.0f);
+                              task.layout_width = task_item.value("layout_width", 0.0f);
+                              task.layout_height = task_item.value("layout_height", 0.0f);
                              tasks.push_back(task);
                          }
                          pages_tasks[page_index] = tasks;
@@ -3147,12 +2785,14 @@ PYBIND11_MODULE(winnerz_core, m) {
              [](PyWinDocument& self,
                 int page_index,
                 float scale,
-                py::object clip) {
-                 return RenderPageToBytes(self.path, self.mem_data, page_index, scale, clip);
+                py::object clip,
+                bool hide_text) {
+                 return RenderPageToBytes(self.doc, page_index, scale, clip, hide_text);
              },
              py::arg("page_index") = 0,
              py::arg("scale") = 1.0f,
-             py::arg("clip") = py::none());
+             py::arg("clip") = py::none(),
+             py::arg("hide_text") = false);
 
 #if defined(WINNERZ_USE_PDFIUM_PREVIEW) && WINNERZ_USE_PDFIUM_PREVIEW
     py::class_<PyPdfiumEditorDoc>(m, "PdfiumEditorDoc")

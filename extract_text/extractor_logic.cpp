@@ -110,9 +110,12 @@ void WinTextExtractor::begin_page(float width, float height) {
     page.mediabox = {0, 0, width, height};
     page.blocks.clear();
     page.scene.clear();
+    page.scene_invocations.clear();
     page.scene_operator_diagnostics.clear();
     text_trace_glyphs.clear();
     next_paint_order = 0;
+    next_scene_invocation_id = 0;
+    scene_invocation_stack.clear();
     current_source_content_obj_id = -1;
     active_text_trace_index_ = -1;
     cur_block = nullptr; cur_line = nullptr;
@@ -137,6 +140,8 @@ int WinTextExtractor::add_text_trace_glyph(const WinTextTraceGlyph& glyph) {
     WinPageSceneItem item;
     item.type = WinSceneItemType::TEXT_GLYPH;
     item.paint_order = text_trace_glyphs.back().paint_order;
+    item.scene_item_id = item.paint_order;
+    item.parent_invocation_id = scene_invocation_stack.empty() ? -1 : scene_invocation_stack.back();
     item.source_content_obj_id = current_source_content_obj_id;
     item.text_trace_index = trace_index;
     item.transform = text_trace_glyphs.back().glyph_matrix;
@@ -192,8 +197,48 @@ void WinTextExtractor::add_scene_operator_diagnostic(const std::string& code,
     diagnostic.message = message;
     diagnostic.resource_name = resource_name;
     diagnostic.source_content_obj_id = current_source_content_obj_id;
+    diagnostic.scene_invocation_id = scene_invocation_stack.empty() ? -1 : scene_invocation_stack.back();
     diagnostic.stream_offset = stream_offset;
     page.scene_operator_diagnostics.push_back(std::move(diagnostic));
+}
+
+int WinTextExtractor::begin_scene_invocation(const std::string& kind,
+                                             const std::string& resource_name,
+                                             int resource_obj_id,
+                                             int source_content_obj_id,
+                                             const float transform[6]) {
+    WinSceneInvocation invocation;
+    invocation.id = next_scene_invocation_id++;
+    invocation.parent_id = scene_invocation_stack.empty() ? -1 : scene_invocation_stack.back();
+    invocation.resource_obj_id = resource_obj_id;
+    invocation.source_content_obj_id = source_content_obj_id;
+    invocation.kind = kind;
+    invocation.resource_name = resource_name;
+    invocation.first_paint_order = next_paint_order;
+    if (transform != nullptr) {
+        for (int i = 0; i < 6; ++i) invocation.transform[static_cast<size_t>(i)] = transform[i];
+    }
+    const int id = invocation.id;
+    page.scene_invocations.push_back(std::move(invocation));
+    scene_invocation_stack.push_back(id);
+    return id;
+}
+
+void WinTextExtractor::end_scene_invocation(int invocation_id) {
+    if (scene_invocation_stack.empty() || scene_invocation_stack.back() != invocation_id) return;
+    scene_invocation_stack.pop_back();
+    for (auto it = page.scene_invocations.rbegin(); it != page.scene_invocations.rend(); ++it) {
+        if (it->id != invocation_id) continue;
+        it->last_paint_order = next_paint_order - 1;
+        it->item_count = (std::max)(0, next_paint_order - it->first_paint_order);
+        return;
+    }
+}
+
+void WinTextExtractor::stamp_scene_item(WinPageSceneItem& item) {
+    item.paint_order = next_paint_order++;
+    item.scene_item_id = item.paint_order;
+    item.parent_invocation_id = scene_invocation_stack.empty() ? -1 : scene_invocation_stack.back();
 }
 
 void WinTextExtractor::add_scene_image(const std::string& resource_name,
@@ -206,7 +251,7 @@ void WinTextExtractor::add_scene_image(const std::string& resource_name,
                                        const WinSceneGraphicsState& graphics_state) {
     WinPageSceneItem item;
     item.type = WinSceneItemType::IMAGE;
-    item.paint_order = next_paint_order++;
+    stamp_scene_item(item);
     item.source_content_obj_id = current_source_content_obj_id;
     item.text_trace_index = active_text_trace_index_;
     item.bbox = bbox;
@@ -262,7 +307,7 @@ void WinTextExtractor::add_scene_inline_image(const Rect& bbox, const float tran
                                                const std::string& color_space, const std::string& filter) {
     WinPageSceneItem item;
     item.type = WinSceneItemType::INLINE_IMAGE;
-    item.paint_order = next_paint_order++;
+    stamp_scene_item(item);
     item.source_content_obj_id = current_source_content_obj_id;
     item.text_trace_index = active_text_trace_index_;
     item.bbox = bbox;
@@ -306,7 +351,7 @@ void WinTextExtractor::add_scene_resource(const std::string& kind, const std::st
     WinPageSceneItem item;
     item.type = kind == "shading" ? WinSceneItemType::SHADING :
                 kind == "pattern" ? WinSceneItemType::PATTERN : WinSceneItemType::ANNOTATION;
-    item.paint_order = next_paint_order++;
+    stamp_scene_item(item);
     item.source_content_obj_id = current_source_content_obj_id;
     item.text_trace_index = active_text_trace_index_;
     item.bbox = bbox;
@@ -349,7 +394,7 @@ void WinTextExtractor::add_scene_path(const Rect& bbox,
                                       const float path_source_ctm[6]) {
     WinPageSceneItem item;
     item.type = WinSceneItemType::VECTOR_PATH;
-    item.paint_order = next_paint_order++;
+    stamp_scene_item(item);
     item.source_content_obj_id = current_source_content_obj_id;
     item.text_trace_index = active_text_trace_index_;
     item.bbox = bbox;

@@ -32,6 +32,9 @@ struct WinInsertTextTask {
     bool italic;
     bool multiline;
     std::string font_family;
+    float rotation = 0.0f;
+    float layout_width = 0.0f;
+    float layout_height = 0.0f;
 };
 struct WinInsertRectTask {
     float x0;

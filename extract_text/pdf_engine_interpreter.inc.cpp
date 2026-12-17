@@ -2073,6 +2073,9 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                         const auto child_form_xobject_map = fit->second.children
                             ? std::shared_ptr<const WinFormXObjectMap>(fit->second.children)
                             : form_xobject_map;
+                        const int scene_invocation_id = extractor.begin_scene_invocation(
+                            fit->second.is_transparency_group ? "transparency_form_xobject" : "form_xobject",
+                            xobj_name, fit->second.obj_id, current_source_content_obj_id, form_ctm);
                         WinPdfInterpreter::run(*(fit->second.stream_ptr),
                                                extractor,
                                                fit->second.font_unicode_map,
@@ -2103,6 +2106,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                                                &fit->second.pattern_map,
                                                &fit->second.type3_charproc_map,
                                                child_image_xobject_prefix);
+                        extractor.end_scene_invocation(scene_invocation_id);
                     }
                 }
                 if (!handled_as_xobject) {

@@ -4,8 +4,10 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 #if defined(WINNERZ_USE_PDFIUM_PREVIEW) && WINNERZ_USE_PDFIUM_PREVIEW
 #include "fpdfview.h"
@@ -30,6 +32,91 @@ namespace {
 
 static std::once_flag g_pdfium_init_once;
 static bool g_pdfium_initialized = false;
+
+struct TextRemovalState {
+	std::unordered_set<FPDF_PAGEOBJECT> visited_forms;
+	std::size_t visited_objects = 0;
+	std::size_t removed_text_objects = 0;
+	std::string error;
+};
+
+constexpr int kMaxFormNestingForTextRemoval = 64;
+constexpr std::size_t kMaxObjectsForTextRemoval = 1'000'000;
+
+static bool RemoveTextFromForm(FPDF_PAGEOBJECT form,
+							  TextRemovalState& state,
+							  int depth) {
+	if (depth > kMaxFormNestingForTextRemoval) {
+		state.error = "hide_text exceeded the maximum nested Form XObject depth";
+		return false;
+	}
+	if (!state.visited_forms.insert(form).second) return true;
+
+	const int object_count = FPDFFormObj_CountObjects(form);
+	if (object_count < 0) {
+		state.error = "PDFium could not enumerate objects in a Form XObject while hiding text";
+		return false;
+	}
+	for (int i = object_count - 1; i >= 0; --i) {
+		if (++state.visited_objects > kMaxObjectsForTextRemoval) {
+			state.error = "hide_text exceeded the maximum page-object traversal limit";
+			return false;
+		}
+		FPDF_PAGEOBJECT child = FPDFFormObj_GetObject(form, static_cast<unsigned long>(i));
+		if (!child) {
+			state.error = "PDFium returned a null object while traversing a Form XObject";
+			return false;
+		}
+		const int type = FPDFPageObj_GetType(child);
+		if (type == FPDF_PAGEOBJ_TEXT) {
+			if (!FPDFFormObj_RemoveObject(form, child)) {
+				state.error = "PDFium could not remove a text object from a Form XObject";
+				return false;
+			}
+			FPDFPageObj_Destroy(child);
+			++state.removed_text_objects;
+		} else if (type == FPDF_PAGEOBJ_FORM && !RemoveTextFromForm(child, state, depth + 1)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool RemovePageTextObjects(FPDF_PAGE page,
+								  TextRemovalState& state) {
+	const int object_count = FPDFPage_CountObjects(page);
+	if (object_count < 0) {
+		state.error = "PDFium could not enumerate page objects while hiding text";
+		return false;
+	}
+	for (int i = object_count - 1; i >= 0; --i) {
+		if (++state.visited_objects > kMaxObjectsForTextRemoval) {
+			state.error = "hide_text exceeded the maximum page-object traversal limit";
+			return false;
+		}
+		FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+		if (!obj) {
+			state.error = "PDFium returned a null object while traversing page content";
+			return false;
+		}
+		const int type = FPDFPageObj_GetType(obj);
+		if (type == FPDF_PAGEOBJ_TEXT) {
+			if (!FPDFPage_RemoveObject(page, obj)) {
+				state.error = "PDFium could not remove a text object from page content";
+				return false;
+			}
+			FPDFPageObj_Destroy(obj);
+			++state.removed_text_objects;
+		} else if (type == FPDF_PAGEOBJ_FORM && !RemoveTextFromForm(obj, state, 1)) {
+			return false;
+		}
+	}
+	if (state.removed_text_objects > 0 && !FPDFPage_GenerateContent(page)) {
+		state.error = "PDFium could not regenerate page content after removing text objects";
+		return false;
+	}
+	return true;
+}
 
 static void InitPdfiumOnce() {
 	FPDF_InitLibrary();
@@ -106,12 +193,20 @@ bool RenderPdfPagePreview(const std::string& pdf_path,
                           std::string* error_message,
                           bool hide_text) {
 	out_image = {};
+	if (error_message != nullptr) error_message->clear();
 
 #if !defined(WINNERZ_USE_PDFIUM_PREVIEW) || !WINNERZ_USE_PDFIUM_PREVIEW
 	return SetError(error_message, "PDFium preview disabled at build time");
 #else
-	if (scale <= 0.0f) {
-		return SetError(error_message, "scale must be > 0");
+	if (!std::isfinite(scale) || scale <= 0.0f) {
+		return SetError(error_message, "scale must be finite and > 0");
+	}
+	if (clip != nullptr) {
+		for (const float coordinate : *clip) {
+			if (!std::isfinite(coordinate)) {
+				return SetError(error_message, "clip coordinates must be finite");
+			}
+		}
 	}
 
 	std::call_once(g_pdfium_init_once, InitPdfiumOnce);
@@ -149,21 +244,30 @@ bool RenderPdfPagePreview(const std::string& pdf_path,
 	}
 	
 	if (hide_text) {
-		const int num_objects = FPDFPage_CountObjects(page);
-		for (int i = num_objects - 1; i >= 0; --i) {
-			FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
-			if (FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_TEXT) {
-				FPDFPage_RemoveObject(page, obj);
-				FPDFPageObj_Destroy(obj);
-			}
+		TextRemovalState removal;
+		if (!RemovePageTextObjects(page, removal)) {
+			FPDF_ClosePage(page);
+			FPDF_CloseDocument(document);
+			return SetError(error_message, removal.error);
 		}
-		FPDFPage_GenerateContent(page);
 	}
 
 	const float page_w = FPDF_GetPageWidthF(page);
 	const float page_h = FPDF_GetPageHeightF(page);
+	if (!std::isfinite(page_w) || !std::isfinite(page_h) || page_w <= 0.0f || page_h <= 0.0f ||
+		page_w * scale > static_cast<float>((std::numeric_limits<int>::max)()) ||
+		page_h * scale > static_cast<float>((std::numeric_limits<int>::max)())) {
+		FPDF_ClosePage(page);
+		FPDF_CloseDocument(document);
+		return SetError(error_message, "PDF page dimensions or requested scale are outside the supported range");
+	}
 	const int full_w = (std::max)(1, static_cast<int>(std::lround(page_w * scale)));
 	const int full_h = (std::max)(1, static_cast<int>(std::lround(page_h * scale)));
+	if (static_cast<uint64_t>(full_w) * static_cast<uint64_t>(full_h) > 268'435'456ULL) {
+		FPDF_ClosePage(page);
+		FPDF_CloseDocument(document);
+		return SetError(error_message, "requested preview exceeds the 268-megapixel safety limit");
+	}
 
 	FPDF_BITMAP bitmap = FPDFBitmap_CreateEx(full_w, full_h, FPDFBitmap_BGRA, nullptr, 0);
 	if (!bitmap) {
@@ -196,6 +300,22 @@ bool RenderPdfPagePreview(const std::string& pdf_path,
 	out_image.height = crop_h;
 	out_image.channels = 4;
 	out_image.stride = crop_w * 4;
+	out_image.page_width_points = page_w;
+	out_image.page_height_points = page_h;
+	out_image.scale = scale;
+	out_image.rendered_bounds_points = {
+		static_cast<float>(crop[0]) / scale,
+		static_cast<float>(crop[1]) / scale,
+		static_cast<float>(crop[2]) / scale,
+		static_cast<float>(crop[3]) / scale
+	};
+	out_image.has_rendered_bounds = true;
+	out_image.rotation_degrees = FPDFPage_GetRotation(page) * 90;
+	out_image.background_rgba = {255, 255, 255, 255};
+	out_image.alpha_is_opaque = true;
+	out_image.hide_text_requested = hide_text;
+	out_image.page_text_hidden = hide_text;
+	out_image.annotations_rendered = true;
 	out_image.rgba.resize(static_cast<size_t>(crop_h) * static_cast<size_t>(out_image.stride));
 
 	for (int y = 0; y < crop_h; ++y) {

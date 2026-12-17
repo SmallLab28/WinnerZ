@@ -26,7 +26,23 @@ struct WinSceneOperatorDiagnostic {
     std::string message;
     std::string resource_name;
     int source_content_obj_id = -1;
+    int scene_invocation_id = -1;
     uint64_t stream_offset = 0;
+};
+
+// One execution of a Form XObject. A form resource can be painted more than
+// once, so resource object IDs alone do not identify a visible instance.
+struct WinSceneInvocation {
+    int id = -1;
+    int parent_id = -1;
+    int resource_obj_id = -1;
+    int source_content_obj_id = -1;
+    std::string kind = "form_xobject";
+    std::string resource_name;
+    std::array<float, 6> transform = {1, 0, 0, 1, 0, 0};
+    int first_paint_order = -1;
+    int last_paint_order = -1;
+    int item_count = 0;
 };
 
 struct WinSceneGraphicsState {
@@ -107,6 +123,10 @@ struct WinTextTraceGlyph {
     int cid = -1; // -1 when the PDF encoding does not let WinnerZ resolve it.
     int gid = -1; // -1 when the font's CIDToGID/CMap does not resolve it.
     int font_obj_id = -1;
+    int resolved_cid = -1;
+    int resolved_gid = -1;
+    bool has_glyph_identity = false;
+    bool composite_font = false;
     std::vector<int> unicode;
     std::string font_resource;
     std::string font_name;
@@ -114,6 +134,7 @@ struct WinTextTraceGlyph {
     std::array<float, 6> ctm = {1, 0, 0, 1, 0, 0};
     std::array<float, 6> glyph_matrix = {1, 0, 0, 1, 0, 0};
     std::vector<float> tj_adjustments_before;
+    std::vector<float> tj_adjustment_advances;
     float font_size = 0.0f;
     float ascender = 0.8f;
     float descender = -0.2f;
@@ -123,6 +144,12 @@ struct WinTextTraceGlyph {
     bool has_quad = false;
     Quad quad = {};
     Rect quad_bbox = {0, 0, 0, 0};
+    std::array<Vec2, 4> quad_page = {};
+    Rect bbox_page = {0, 0, 0, 0};
+    Vec2 baseline_start_page = {0, 0};
+    Vec2 baseline_end_page = {0, 0};
+    Vec2 direction_page = {0, 0};
+    Vec2 advance_page = {0, 0};
     Vec2 baseline_end = {0, 0};
     Vec2 direction = {0, 0};
     float char_spacing = 0.0f;
@@ -131,6 +158,17 @@ struct WinTextTraceGlyph {
     float text_rise = 0.0f;
     int writing_mode = 0;
     int text_render_mode = 0;
+    // Optional core-computed fallback geometry for executable Type 3 glyphs.
+    // Ordinary font-outline metrics are preferred when available.
+    std::array<float, 4> scene_ink_bbox_page = {0, 0, 0, 0};
+    std::array<float, 4> scene_visible_ink_bbox_page = {0, 0, 0, 0};
+    bool has_scene_ink_bbox = false;
+    bool has_scene_visible_ink_bbox = false;
+    bool scene_ink_bbox_is_exact = false;
+    bool scene_visible_ink_bbox_is_exact = false;
+    std::string scene_ink_bbox_confidence = "unavailable";
+    std::string scene_visible_ink_bbox_confidence = "unavailable";
+    std::string scene_ink_bbox_source = "unavailable";
     float stroke_line_width = 1.0f;
     float stroke_miter_limit = 10.0f;
     std::string rendering_intent = "RelativeColorimetric";
@@ -181,10 +219,18 @@ enum class WinSceneItemType { TEXT_GLYPH, IMAGE, VECTOR_PATH, INLINE_IMAGE, SHAD
 
 struct WinPageSceneItem {
     WinSceneItemType type = WinSceneItemType::TEXT_GLYPH;
+    // paint_order is also the stable per-extraction scene item ID.
+    int scene_item_id = -1;
+    int parent_invocation_id = -1;
     int paint_order = -1;
     int source_content_obj_id = -1;
     Rect bbox = {0, 0, 0, 0};
     bool has_bbox = false;
+    std::array<float, 4> visible_bbox_page = {0, 0, 0, 0};
+    bool has_visible_bbox_page = false;
+    bool visible_bbox_is_exact = false;
+    std::string visible_bbox_confidence = "unavailable";
+    std::string visible_bbox_source = "scene_bbox_and_clip_bounds";
     std::array<float, 6> transform = {1, 0, 0, 1, 0, 0};
     bool has_transform = false;
     std::array<float, 6> path_source_ctm = {1, 0, 0, 1, 0, 0};
@@ -348,6 +394,7 @@ struct WinPage {
     Rect mediabox;
     std::vector<WinBlock> blocks;
     std::vector<WinPageSceneItem> scene;
+    std::vector<WinSceneInvocation> scene_invocations;
     std::vector<WinSceneOperatorDiagnostic> scene_operator_diagnostics;
 };
 
@@ -401,6 +448,12 @@ public:
                                        const std::string& message,
                                        uint64_t stream_offset = 0,
                                        const std::string& resource_name = {});
+    int begin_scene_invocation(const std::string& kind,
+                               const std::string& resource_name,
+                               int resource_obj_id,
+                               int source_content_obj_id,
+                               const float transform[6]);
+    void end_scene_invocation(int invocation_id);
     const std::vector<WinTextTraceGlyph>& text_trace() const { return text_trace_glyphs; }
     void set_source_content_obj_id(int object_id) { current_source_content_obj_id = object_id; }
 
@@ -428,6 +481,7 @@ private:
                       float size, uint32_t color, bool bold, bool italic, bool serif, bool mono,
                       int wmode, int bidi, bool force_new_line, float ascender, float descender, bool is_synthetic_space,
                       int text_trace_index);
+    void stamp_scene_item(WinPageSceneItem& item);
 
     WinPage page;
     WinBlock* cur_block;
@@ -444,6 +498,8 @@ private:
     bool last_was_fake_bold;
     std::vector<WinTextTraceGlyph> text_trace_glyphs;
     int next_paint_order = 0;
+    int next_scene_invocation_id = 0;
+    std::vector<int> scene_invocation_stack;
     int current_source_content_obj_id = -1;
     int active_text_trace_index_ = -1;
 };

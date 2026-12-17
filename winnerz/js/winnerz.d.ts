@@ -70,12 +70,75 @@ export interface WasmSimpleBlock {
 }
 
 export interface TextParagraph {
+  /** Page-local layout ID; combine with parent_id for a unique layout path. */
+  id: string;
+  parent_id: string | null;
+  region_id: string | null;
+  /** Geometric column candidate; confidence is zero when the column is unknown. */
+  column_id: string | null;
+  spans_columns: boolean;
+  layout_kind: 'column_paragraph' | 'spanning_block' | 'unknown';
+  order: number | null;
+  reading_order_scope: string | null;
+  reading_order_confidence: number;
+  layout_classification: 'paragraph_candidate' | 'unknown';
+  layout_confidence: number;
+  column_confidence: number;
+  layout_source: 'tagged_structure_unmapped' | 'unknown' | 'geometric_inference';
   text: string;
   bbox: BBox;
   block_no: number;
-  lines: Array<{ text: string; bbox: BBox }>;
+  classification: 'paragraph_candidate';
+  confidence: number;
+  /** Full set of non-whitespace font/size pairs shared by all grouped lines. */
+  font_signature: Array<{ font: string; size_pt: number }>;
+  /** Set only when the line has one font/size pair throughout. */
+  font_size_pt: number | null;
+  font_match_confidence: number;
+  lines: Array<{
+    text: string;
+    bbox: BBox;
+    baseline: number;
+    baseline_origin: Point2;
+    direction: Point2;
+    wmode: number;
+    block_no: number;
+    line_no: number;
+    font_signature: Array<{ font: string; size_pt: number }>;
+    font_style_confidence: number;
+    runs: WasmSpan[];
+  }>;
   /** Baseline-to-baseline gaps in page coordinates. */
   line_gaps: number[];
+  /** PDF line geometry does not establish whether a visual boundary was a hard break. */
+  line_breaks: Array<{
+    after_line: number;
+    kind: 'visual_line_boundary';
+    hard_break: null;
+    source: 'pdf_positioning';
+    confidence: 0;
+  }>;
+  /** Extra gap beyond the local typical line gap; null when no neighboring line exists. */
+  baseline_gap_before_pt: number | null;
+  baseline_gap_after_pt: number | null;
+  paragraph_spacing_before_pt: number | null;
+  paragraph_spacing_after_pt: number | null;
+  paragraph_spacing_confidence: number;
+  paragraph_spacing_source: 'excess_baseline_gap_estimate';
+  alignment: 'left' | 'right' | 'center' | 'mixed' | 'unknown';
+  alignment_confidence: number;
+  /** Positive values mean the first line is shifted forward from following lines. */
+  first_line_indent_pt: number | null;
+  first_line_indent_confidence: number;
+  tab_candidates: Array<{
+    line_no: number;
+    after_run: number;
+    position_pt: number | null;
+    gap_pt: number | null;
+    kind: 'explicit_tab_character' | 'geometric_gap_candidate';
+    source: 'unicode_text' | 'geometry';
+    confidence: number;
+  }>;
 }
 
 export interface PageRect {
@@ -280,6 +343,11 @@ export type PageSceneItemBase = {
   has_clip_box: boolean;
   /** Ordered clipping constraints intersected together. */
   clip_paths: PageSceneClipPath[];
+  /** Conservative visible geometry in cropped page coordinates; null when unavailable or clipped out. */
+  visible_bbox_page?: BBox | null;
+  visible_bbox_confidence?: 'estimated_after_clip_bounds' | 'estimated_from_scene_bbox' | 'clipped_out' | 'invalid_geometry' | 'unavailable';
+  visible_bbox_is_exact?: boolean;
+  visible_bbox_source?: 'scene_bbox_and_clip_bounds' | string;
   marked_content_tags: string[];
   marked_content_id: number | null;
   optional_content_name: string | null;
@@ -473,6 +541,8 @@ export interface LayoutLine {
   order: number;
   text: string;
   bbox: BBox;
+  block_no?: number;
+  line_no?: number;
   baseline: Point2 | null;
   direction: Point2;
   wmode: number;
@@ -543,6 +613,28 @@ export interface WasmRenderedPage {
   channels: number;
   stride: number;
   samples: Uint8Array;
+  page_width_points: number;
+  page_height_points: number;
+  scale: number;
+  rendered_bounds_points: BBox;
+  has_rendered_bounds: boolean;
+  rotation_degrees: number;
+  background_rgba: [number, number, number, number];
+  alpha_is_opaque: boolean;
+  hide_text_requested: boolean;
+  page_text_hidden: boolean;
+  annotations_rendered: boolean;
+}
+
+/** Page-wide graphics composite; raster is not split into individual scene-item images. */
+export interface PageSceneRendered {
+  render_scope: 'page_graphics_composite';
+  renderer: 'PDFium';
+  hide_text_requested: boolean;
+  text_hide_scope: 'page_text_objects';
+  background_rgb: [number, number, number];
+  scene: PageScene;
+  raster: WasmRenderedPage;
 }
 
 /** Hình vẽ Vector từ PDFium */
@@ -570,8 +662,12 @@ export interface WasmDocument {
   getDict(pageIndex: number, sort?: boolean): string;
   getRawDict(pageIndex: number, sort?: boolean): string;
   getTextTrace(pageIndex: number): string;
-  getPageScene(pageIndex: number): string;
+  getParagraphsJson(pageIndex: number, sort?: boolean): string;
+  getPageLayoutJson(pageIndex: number, sort?: boolean): string;
+  getParagraphsWithLayoutJson(pageIndex: number, sort?: boolean): string;
+  getPageScene(pageIndex: number, appearanceMode?: 'normal' | 'rollover' | 'down'): string;
   getPageSceneForAppearance(pageIndex: number, appearanceMode: 'normal' | 'rollover' | 'down'): string;
+  getPageSceneRendered(pageIndex: number, scale: number, clip: number[] | Float32Array | null, appearanceMode?: 'normal' | 'rollover' | 'down'): PageSceneRendered;
   getPageGeometry(pageIndex: number): string;
   getBlocks(pageIndex: number, sort?: boolean): string;
   extractText(pageIndex: number): string;
@@ -587,7 +683,7 @@ export interface WasmDocument {
   extractFont(fontObjId: number): Uint8Array | null;
   getImages(pageIndex: number): Array<{id: string, width: number, height: number, bpc: number, colorspace: string, filter: string, stream: Uint8Array | null}>;
   getDrawings(pageIndex: number): WasmDrawingItem[];
-  renderPage(pageIndex: number, scale: number, clip: number[] | Float32Array | null): WasmRenderedPage;
+  renderPage(pageIndex: number, scale: number, clip: number[] | Float32Array | null, opts?: boolean | { hide_text?: boolean }): WasmRenderedPage;
 
   // ── Redaction (Trả về Uint8Array) ───────────────────────────────────────────
   redactPagesBytes(pageRectsMapJson: string): Uint8Array;
@@ -629,8 +725,6 @@ declare function createWinnerzModule(options?: {
   locateFile?: (path: string, prefix: string) => string;
 }): Promise<WinnerzModule>;
 
-export default createWinnerzModule;
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // 3. High-level wrapper API (winnerz_wrapper.js)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -644,6 +738,7 @@ export declare class Page {
   get_text(mode?: 'text' | 'dict' | 'rawdict' | 'json' | 'rawjson' | 'blocks' | 'paragraph' | 'paragraphs', sort?: boolean): string | WasmPageDict | WasmSimpleBlock[] | TextParagraph[];
   get_text_trace(): GlyphTrace[];
   get_page_scene(appearanceMode?: 'normal' | 'rollover' | 'down'): PageScene;
+  get_page_scene_rendered(scale?: number, clip?: [number, number, number, number] | null, appearanceMode?: 'normal' | 'rollover' | 'down'): PageSceneRendered;
   get_page_layout(): PageLayout;
   get_page_geometry(): PageGeometry;
   get_page_font_basenames(): WasmFontBasenameMap;
@@ -680,6 +775,7 @@ export declare class Document {
   get_text(pageIndex: number, mode?: 'text' | 'dict' | 'rawdict' | 'json' | 'rawjson' | 'blocks' | 'paragraph' | 'paragraphs', sort?: boolean): string | WasmPageDict | WasmSimpleBlock[] | TextParagraph[];
   get_text_trace(pageIndex: number): GlyphTrace[];
   get_page_scene(pageIndex: number, appearanceMode?: 'normal' | 'rollover' | 'down'): PageScene;
+  get_page_scene_rendered(pageIndex: number, scale?: number, clip?: [number, number, number, number] | null, appearanceMode?: 'normal' | 'rollover' | 'down'): PageSceneRendered;
   get_page_layout(pageIndex: number): PageLayout;
 
   get_page_font_basenames(pageIndex: number): WasmFontBasenameMap;
@@ -723,7 +819,6 @@ export declare class Document {
   }>>, fonts_dir?: string): Uint8Array;
 
   close(): void;
-  [Symbol.dispose](): void;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -772,7 +867,6 @@ export declare class PdfiumEditorDoc {
 
   /** Đóng và giải phóng bộ nhớ WASM. */
   close(): void;
-  [Symbol.dispose](): void;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
