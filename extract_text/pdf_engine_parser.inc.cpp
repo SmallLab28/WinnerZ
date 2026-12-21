@@ -939,7 +939,6 @@ std::vector<uint8_t> WinPdfDocument::save_incremental_update(
         current_max_id = (std::max)(current_max_id, id);
     }
 
-    bool is_prev_stream = false;
     std::string extra_id_entry;
     int old_info_id = 0;
 
@@ -950,13 +949,11 @@ std::vector<uint8_t> WinPdfDocument::save_incremental_update(
         
         size_t dict_start = std::string::npos;
         if (pos + 4 <= src.size() && src.substr(pos, 4) == "xref") {
-            is_prev_stream = false;
             size_t trailer_pos = src.find("trailer", pos);
             if (trailer_pos != std::string::npos) {
                 dict_start = src.find("<<", trailer_pos);
             }
         } else {
-            is_prev_stream = true;
             dict_start = src.find("<<", pos);
         }
         
@@ -1056,12 +1053,9 @@ std::vector<uint8_t> WinPdfDocument::save_incremental_update(
         i = j;
     }
 
-    std::string prev_link;
-    if (is_prev_stream) {
-        prev_link = " /XRefStm " + std::to_string(prev_startxref);
-    } else {
-        prev_link = " /Prev " + std::to_string(prev_startxref);
-    }
+    // /Prev links to the preceding revision, including an xref stream.
+    // /XRefStm is reserved for a hybrid xref stream in this revision.
+    const std::string prev_link = " /Prev " + std::to_string(prev_startxref);
 
     const int size_value = current_max_id + 1;
     out += "trailer\n<< /Size " + std::to_string(size_value) + " /Root " + std::to_string(root_id) +
@@ -3511,14 +3505,17 @@ WinPagePaintResourceMap WinPdfDocument::get_page_pattern_map(int page_idx) {
     return out;
 }
 
-std::vector<WinPageAnnotation> WinPdfDocument::get_page_annotations(int page_idx) {
+std::vector<WinPageAnnotation> WinPdfDocument::get_page_annotations(int page_idx, bool include_structure) {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
     std::vector<WinPageAnnotation> out;
     if (page_idx < 0 || page_idx >= static_cast<int>(page_ids.size())) return out;
 
     const WinPdfObject page_object = read_obj(page_ids[page_idx]);
     const std::vector<int> annotation_ids = parse_ref_array_after_key(page_object.dict, "/Annots");
-    const std::vector<WinPageStructureMark> structure_marks = get_page_structure_marks(page_idx);
+    // No annotations means no OBJR links to resolve for this page.
+    if (annotation_ids.empty()) return out;
+    const std::vector<WinPageStructureMark> structure_marks = include_structure
+        ? get_page_structure_marks(page_idx) : std::vector<WinPageStructureMark>{};
     out.reserve(annotation_ids.size());
     for (const int annotation_id : annotation_ids) {
         if (annotation_id <= 0) continue;
@@ -4967,7 +4964,7 @@ std::string base_font_name = parse_name_value_after_key(font_obj.dict, "/BaseFon
             std::make_shared<const WinFormXObjectMap>(out);
     }
 
-    for (const WinPageAnnotation& annotation : get_page_annotations(page_idx)) {
+    for (const WinPageAnnotation& annotation : get_page_annotations(page_idx, false)) {
       for (const WinPageAnnotationAppearance& ap_info : annotation.appearances) {
         if (ap_info.object_id <= 0 || ap_info.resource_name.empty() ||
             !ap_info.stream_decoded || ap_info.decoded_stream.empty()) {
@@ -5064,17 +5061,16 @@ std::string base_font_name = parse_name_value_after_key(font_obj.dict, "/BaseFon
     return out_ptr;
 }
 
-std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject_map(int page_idx) {
+std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject_map(int page_idx, bool decode_images, bool lazy_images) {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
-    if (cached_page_image_xobject_maps.count(page_idx)) {
-        return cached_page_image_xobject_maps[page_idx];
-    }
+    auto& page_cache = lazy_images ? cached_page_lazy_image_maps : (decode_images ? cached_page_image_xobject_maps : cached_page_image_metadata_maps);
+    if (page_cache.count(page_idx)) return page_cache.at(page_idx);
     
     auto out_ptr = std::make_shared<WinImageXObjectMap>();
     WinImageXObjectMap& out = *out_ptr;
     
     if (page_idx < 0 || page_idx >= static_cast<int>(page_ids.size()) || page_ids.empty()) {
-        cached_page_image_xobject_maps[page_idx] = out_ptr;
+        page_cache[page_idx] = out_ptr;
         return out_ptr;
     }
 
@@ -5179,6 +5175,11 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
     };
     auto populate_mask_image = [&](int object_id, WinImageMaskXObject& mask) {
         if (object_id <= 0) return;
+        const auto cached_mask = cached_image_masks.find(object_id);
+        if (cached_mask != cached_image_masks.end()) {
+            mask = cached_mask->second;
+            return;
+        }
         const WinPdfObject object = read_obj(object_id);
         if (!object.is_stream || object.stream.empty()) return;
         std::string dict = object.dict;
@@ -5213,26 +5214,46 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
                 std::make_shared<const std::vector<uint8_t>>(decoded);
         }
         mask.stream_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+        cached_image_masks[object_id] = mask;
     };
 
-    std::function<WinImageXObjectMap(const std::string&, std::set<int>&)> build_images;
-    build_images = [&](const std::string& resources_dict, std::set<int>& recursion_guard) -> WinImageXObjectMap {
+    auto build_images = [&](const std::string& root_resources, std::set<int>& recursion_guard) -> WinImageXObjectMap {
         WinImageXObjectMap images;
-        if (resources_dict.empty()) return images;
+        struct Frame {
+            std::string resources, prefix;
+            int owner = -1;
+            std::map<std::string, int> refs;
+            std::map<std::string, int>::iterator next;
+        };
+        std::vector<std::unique_ptr<Frame>> stack;
+        auto push_frame = [&](const std::string& resources, const std::string& prefix, int owner) {
+            if (resources.empty()) return false;
+            std::string xdict;
+            const int ref = parse_ref_id_after_key(resources, "/XObject");
+            if (ref > 0) xdict = read_obj(ref).dict;
+            if (xdict.empty()) extract_inline_dict_after_key(resources, "/XObject", xdict);
+            if (xdict.empty()) return false;
+            auto frame = std::make_unique<Frame>();
+            frame->resources = resources;
+            frame->prefix = prefix;
+            frame->owner = owner;
+            frame->refs = parse_font_refs_from_dict(xdict);
+            frame->next = frame->refs.begin();
+            stack.push_back(std::move(frame));
+            return true;
+        };
+        push_frame(root_resources, "", -1);
+        while (!stack.empty()) {
+            Frame& frame = *stack.back();
+            if (frame.next == frame.refs.end()) {
+                if (frame.owner > 0) recursion_guard.erase(frame.owner);
+                stack.pop_back();
+                continue;
+            }
+            const auto it = *frame.next++;
+            const std::string resources_dict = frame.resources;
+            const std::string prefix = frame.prefix;
 
-        std::string xobject_dict;
-        int xobject_ref = parse_ref_id_after_key(resources_dict, "/XObject");
-        if (xobject_ref > 0) {
-            WinPdfObject xobject_obj = read_obj(xobject_ref);
-            xobject_dict = xobject_obj.dict;
-        }
-        if (xobject_dict.empty()) {
-            extract_inline_dict_after_key(resources_dict, "/XObject", xobject_dict);
-        }
-        if (xobject_dict.empty()) return images;
-
-        std::map<std::string, int> xobject_refs = parse_font_refs_from_dict(xobject_dict);
-        for (const auto& it : xobject_refs) {
             const int xobj_id = it.second;
             if (xobj_id <= 0 || recursion_guard.find(xobj_id) != recursion_guard.end()) {
                 continue;
@@ -5428,12 +5449,42 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
                     populate_mask_image(smask_ref, img.soft_mask_image);
                     img.smask_ptr = img.soft_mask_image.stream_ptr;
                 }
-                if (img.mask_obj_id > 0) populate_mask_image(img.mask_obj_id, img.mask_image);
+                if (decode_images && img.mask_obj_id > 0) populate_mask_image(img.mask_obj_id, img.mask_image);
 
                 img.filter = parse_filter_value(xobj_dict);
+                // Return a JPEG verbatim only for a single DCT filter without
+                // decoding parameters that could alter its interpretation.
+                const auto filter_entry = image_entries.find("Filter");
+                const auto parms_entry = image_entries.find("DecodeParms");
+                if (filter_entry != image_entries.end()) {
+                    const std::string filter_value = trim_copy(filter_entry->second);
+                    img.jpeg_passthrough_safe =
+                        (filter_value == "/DCTDecode" || filter_value == "/DCT") &&
+                        (parms_entry == image_entries.end() || trim_copy(parms_entry->second) == "null");
+                }
                 
                 std::shared_ptr<const std::vector<uint8_t>> decoded_ptr;
-                if (cached_decoded_streams.count(xobj_id)) {
+                if (!decode_images) {
+                    img.metadata_only = true;
+                } else if (lazy_images) {
+                    // The document owns this map and outlives interpretation.
+                    // Capture the encoded stream once; decode only on a Do.
+                    auto source = std::make_shared<const std::vector<uint8_t>>(std::move(xobj.stream));
+                    img.load_stream = [this, source, xobj_dict, xobj_id](WinImageXObject& target) {
+                        std::lock_guard<std::recursive_mutex> lock(cache_mutex);
+                        const auto found = cached_decoded_streams.find(xobj_id);
+                        if (found != cached_decoded_streams.end()) {
+                            target.stream_ptr = found->second;
+                            target.stream_decoded = !target.stream_ptr->empty();
+                            return;
+                        }
+                        auto decoded = decode_stream_data(*source, xobj_dict, this);
+                        target.stream_decoded = !decoded.empty();
+                        if (decoded.empty()) decoded = *source;
+                        target.stream_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+                        cached_decoded_streams[xobj_id] = target.stream_ptr;
+                    };
+                } else if (cached_decoded_streams.count(xobj_id)) {
                     decoded_ptr = cached_decoded_streams[xobj_id];
                     img.stream_decoded = true;
                 } else {
@@ -5446,35 +5497,33 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
                     cached_decoded_streams[xobj_id] = decoded_ptr;
                 }
                 img.stream_ptr = decoded_ptr;
-                images[it.first] = std::move(img);
+                images[prefix + it.first] = std::move(img);
             } else if (subtype == "Form") {
                 std::string child_resources = resolve_resources_dict(xobj_dict, resources_dict);
                 if (child_resources.empty() || child_resources == resources_dict) {
                     continue;
                 }
-                recursion_guard.insert(xobj_id);
-                WinImageXObjectMap child_images = build_images(child_resources, recursion_guard);
-                for (auto& child : child_images) {
-                    images[it.first + "_" + child.first] = std::move(child.second);
-                }
+                if (push_frame(child_resources, prefix + it.first + "_", xobj_id))
+                    recursion_guard.insert(xobj_id);
             }
         }
         return images;
     };
 
     std::set<int> recursion_guard;
-    const auto cached_base_it = cached_resource_image_xobject_maps.find(page_resources_dict);
-    if (!page_resources_dict.empty() && cached_base_it != cached_resource_image_xobject_maps.end()) {
+    const std::string image_resource_key = lazy_images ? "lazy:" + page_resources_dict : page_resources_dict;
+    const auto cached_base_it = cached_resource_image_xobject_maps.find(image_resource_key);
+    if (decode_images && !page_resources_dict.empty() && cached_base_it != cached_resource_image_xobject_maps.end()) {
         out = *cached_base_it->second;
     } else if (!page_resources_dict.empty()) {
         out = build_images(page_resources_dict, recursion_guard);
         // Keep shared page resources separate from page-specific annotation
         // appearance image aliases added below.
-        cached_resource_image_xobject_maps[page_resources_dict] =
+        if (decode_images) cached_resource_image_xobject_maps[image_resource_key] =
             std::make_shared<const WinImageXObjectMap>(out);
     }
 
-    for (const WinPageAnnotation& annotation : get_page_annotations(page_idx)) {
+    for (const WinPageAnnotation& annotation : get_page_annotations(page_idx, false)) {
         for (const WinPageAnnotationAppearance& ap_info : annotation.appearances) {
             if (ap_info.object_id <= 0 || ap_info.resource_name.empty() ||
                 !ap_info.stream_decoded || ap_info.decoded_stream.empty()) {
@@ -5493,7 +5542,7 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
         }
     }
 
-    cached_page_image_xobject_maps[page_idx] = out_ptr;
+    page_cache[page_idx] = out_ptr;
     return out_ptr;
 }
 
@@ -6494,11 +6543,13 @@ WinPdfObject WinPdfDocument::read_obj_from_offset(int id, size_t offset) {
             return std::string_view::npos;
         }
         end_pos = std::min(end_pos, fv_size);
-        size_t p = raw.find(token, start_pos);
-        if (p == std::string_view::npos || p > end_pos) {
+        const size_t token_size = std::strlen(token);
+        const size_t end_exclusive = end_pos < fv_size
+            ? end_pos + (std::min)(token_size, fv_size - end_pos) : fv_size;
+        if (end_exclusive < start_pos || token_size > end_exclusive - start_pos)
             return std::string_view::npos;
-        }
-        return p;
+        const size_t p = raw.substr(start_pos, end_exclusive - start_pos).find(token);
+        return p == std::string_view::npos ? p : start_pos + p;
     };
 
     size_t header_scan_end = std::min(fv_size, offset + static_cast<size_t>(128));
@@ -6689,6 +6740,8 @@ void WinPdfDocument::load_objstm(int container_id) {
 WinPdfObject WinPdfDocument::read_obj_from_objstm(int id) {
     WinPdfObject obj;
     obj.id = id;
+    // Objects stored in an object stream always have generation zero.
+    obj.gen = 0;
 
     auto hit = objstm_lookup.find(id);
     if (hit == objstm_lookup.end()) {

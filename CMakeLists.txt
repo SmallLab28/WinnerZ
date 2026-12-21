@@ -62,6 +62,8 @@ add_library(WinnerZ STATIC
     redactor/redactor.cpp
     src/preview_pdf.cpp
     extract_text/extractor_logic.cpp
+    extract_text/glyph_position_index.hpp
+    extract_text/glyph_deduplication.hpp
     extract_text/page_scene.cpp
     extract_text/page_layout_mode.cpp
     extract_text/scene_visible_geometry.cpp
@@ -110,6 +112,19 @@ target_include_directories(WinnerZ PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/extract_text"
 )
+
+# Optional standalone tests use the same include directories as the core.
+option(WINNERZ_BUILD_TESTS "Build WinnerZ regression tests" OFF)
+if(WINNERZ_BUILD_TESTS)
+    enable_testing()
+    foreach(test_name IN ITEMS glyph_position_index_test glyph_deduplication_test)
+        add_executable(${test_name} tests/${test_name}.cpp)
+        target_include_directories(${test_name} PRIVATE
+            "$<TARGET_PROPERTY:WinnerZ,INTERFACE_INCLUDE_DIRECTORIES>")
+        target_compile_features(${test_name} PRIVATE cxx_std_20)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+    endforeach()
+endif()
 
 if(UNIX AND NOT APPLE)
     find_library(
@@ -216,6 +231,7 @@ endif()
 
 if(ZLIB_FOUND)
     target_link_libraries(WinnerZ PUBLIC ZLIB::ZLIB)
+    target_compile_definitions(WinnerZ PRIVATE WINNERZ_USE_ZLIB=1)
 endif()
 
 

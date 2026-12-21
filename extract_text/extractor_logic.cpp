@@ -5,6 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#include <cstdlib>
+#include <climits>
+#include <limits>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define WINNERZ_IMAGE_SSE2 1
+#endif
 
 namespace WinExtract {
 
@@ -113,6 +120,9 @@ void WinTextExtractor::begin_page(float width, float height) {
     page.scene_invocations.clear();
     page.scene_operator_diagnostics.clear();
     text_trace_glyphs.clear();
+    fake_bold_index_.clear();
+    fake_bold_locations_.clear();
+    fake_bold_index_dirty_ = false;
     next_paint_order = 0;
     next_scene_invocation_id = 0;
     scene_invocation_stack.clear();
@@ -130,12 +140,13 @@ void WinTextExtractor::hint_new_text_obj() {
     new_obj = true;
 }
 
-int WinTextExtractor::add_text_trace_glyph(const WinTextTraceGlyph& glyph) {
-    WinTextTraceGlyph recorded = glyph;
+int WinTextExtractor::add_text_trace_glyph(WinTextTraceGlyph recorded) {
+    if (!collect_text_trace) return -1;
     recorded.paint_order = next_paint_order++;
     recorded.source_content_obj_id = current_source_content_obj_id;
     const int trace_index = static_cast<int>(text_trace_glyphs.size());
     text_trace_glyphs.push_back(std::move(recorded));
+    if (!collect_scene) return trace_index;
 
     WinPageSceneItem item;
     item.type = WinSceneItemType::TEXT_GLYPH;
@@ -191,6 +202,7 @@ void WinTextExtractor::add_scene_operator_diagnostic(const std::string& code,
                                                       const std::string& message,
                                                       uint64_t stream_offset,
                                                       const std::string& resource_name) {
+    if (!collect_scene) return;
     WinSceneOperatorDiagnostic diagnostic;
     diagnostic.code = code;
     diagnostic.operator_name = operator_name;
@@ -207,6 +219,7 @@ int WinTextExtractor::begin_scene_invocation(const std::string& kind,
                                              int resource_obj_id,
                                              int source_content_obj_id,
                                              const float transform[6]) {
+    if (!collect_scene) return -1;
     WinSceneInvocation invocation;
     invocation.id = next_scene_invocation_id++;
     invocation.parent_id = scene_invocation_stack.empty() ? -1 : scene_invocation_stack.back();
@@ -249,6 +262,7 @@ void WinTextExtractor::add_scene_image(const std::string& resource_name,
                                        const Rect& clip_box,
                                        const std::vector<WinSceneClipPath>& clip_paths,
                                        const WinSceneGraphicsState& graphics_state) {
+    if (!collect_scene) return;
     WinPageSceneItem item;
     item.type = WinSceneItemType::IMAGE;
     stamp_scene_item(item);
@@ -305,6 +319,7 @@ void WinTextExtractor::add_scene_inline_image(const Rect& bbox, const float tran
                                                std::vector<uint8_t> encoded_data,
                                                int width, int height, int bits_per_component,
                                                const std::string& color_space, const std::string& filter) {
+    if (!collect_scene) return;
     WinPageSceneItem item;
     item.type = WinSceneItemType::INLINE_IMAGE;
     stamp_scene_item(item);
@@ -348,6 +363,7 @@ void WinTextExtractor::add_scene_resource(const std::string& kind, const std::st
                                            const WinSceneGraphicsState& graphics_state,
                                            const std::string& raw_dictionary,
                                            std::vector<uint8_t> encoded_data) {
+    if (!collect_scene) return;
     WinPageSceneItem item;
     item.type = kind == "shading" ? WinSceneItemType::SHADING :
                 kind == "pattern" ? WinSceneItemType::PATTERN : WinSceneItemType::ANNOTATION;
@@ -392,6 +408,7 @@ void WinTextExtractor::add_scene_path(const Rect& bbox,
                                       const std::vector<WinSceneClipPath>& clip_paths,
                                       const WinSceneGraphicsState& graphics_state,
                                       const float path_source_ctm[6]) {
+    if (!collect_scene) return;
     WinPageSceneItem item;
     item.type = WinSceneItemType::VECTOR_PATH;
     stamp_scene_item(item);
@@ -454,57 +471,61 @@ static bool is_within_fake_bold_distance(float a, float b, float size) {
     return size > 0 ? (d / size) < FAKE_BOLD_MAX_DIST : d < FAKE_BOLD_MAX_DIST;
 }
 
-static bool check_for_fake_bold(
-    WinBlock* first_block_ptr,
-    std::vector<WinBlock>& blocks,
-    const std::string &font_name,
-    int c,
-    Vec2 p,
-    float size,
-    bool bold,
-    bool italic,
-    uint32_t color
-)
-{
-    (void)first_block_ptr;
-    for (auto& block : blocks) {
-        if (block.type != BlockType::TEXT) continue;
-        for (auto& line : block.lines) {
-            WinChar* prev_char = nullptr;
-            for (auto& ch : line.chars) {
-                if (ch.c == c &&
-                    is_within_fake_bold_distance(ch.origin.x, p.x, size) &&
-                    is_within_fake_bold_distance(ch.origin.y, p.y, size) &&
-                    ch.font_name == font_name)
-                {
-                    if (c == ' ') {
-                        // Overlaying spaces only counts as boldening if a
-                        // neighbouring char is already marked bold.
-                        WinChar* next_char = nullptr;
-                        // find char after ch within the same line
-                        for (size_t k = 0; k < line.chars.size(); ++k) {
-                            if (&line.chars[k] == &ch && k + 1 < line.chars.size()) {
-                                next_char = &line.chars[k + 1];
-                            }
-                        }
-                        if ((prev_char && prev_char->is_bold) || (next_char && next_char->is_bold)) {
-                            ch.is_bold = true;
-                        }
-                        ch.color = color;
-                        return true;
-                    } else {
-                        ch.is_bold = true;
-                        ch.color = color;
-                        return true;
-                    }
+void WinTextExtractor::index_last_character() {
+    if (!cur_block || !cur_line || cur_line->chars.empty()) return;
+    if (!collect_styles) {
+        fake_bold_index_dirty_ = true;
+        return;
+    }
+    if (fake_bold_index_dirty_) return;
+    const WinChar& ch = cur_line->chars.back();
+    fake_bold_index_.add(ch.c, ch.origin.x, ch.origin.y);
+    fake_bold_locations_.push_back({page.blocks.size() - 1,
+        cur_block->lines.size() - 1, cur_line->chars.size() - 1});
+}
+
+bool WinTextExtractor::check_for_fake_bold(
+    const std::string& font_name, int c, Vec2 p, float size, uint32_t color) {
+    if (fake_bold_index_dirty_) {
+        fake_bold_index_.clear();
+        fake_bold_locations_.clear();
+        for (size_t b = 0; b < page.blocks.size(); ++b) {
+            const auto& block = page.blocks[b];
+            if (block.type != BlockType::TEXT) continue;
+            for (size_t l = 0; l < block.lines.size(); ++l) {
+                const auto& chars = block.lines[l].chars;
+                for (size_t i = 0; i < chars.size(); ++i) {
+                    const auto& ch = chars[i];
+                    fake_bold_index_.add(ch.c, ch.origin.x, ch.origin.y);
+                    fake_bold_locations_.push_back({b, l, i});
                 }
-                prev_char = &ch;
             }
         }
+        fake_bold_index_dirty_ = false;
     }
-    (void)italic;
-    (void)bold;
-    return false;
+    size_t best = std::numeric_limits<size_t>::max();
+    const float radius = size > 0 ? size * FAKE_BOLD_MAX_DIST : FAKE_BOLD_MAX_DIST;
+    fake_bold_index_.visit_near(c, p.x, p.y, radius, [&](size_t id) {
+        if (id >= best) return;
+        const auto& loc = fake_bold_locations_[id];
+        const WinChar& ch = page.blocks[loc.block].lines[loc.line].chars[loc.character];
+        if (ch.c == c && ch.font_name == font_name &&
+            is_within_fake_bold_distance(ch.origin.x, p.x, size) &&
+            is_within_fake_bold_distance(ch.origin.y, p.y, size)) best = id;
+    });
+    if (best == std::numeric_limits<size_t>::max()) return false;
+    const auto& loc = fake_bold_locations_[best];
+    auto& chars = page.blocks[loc.block].lines[loc.line].chars;
+    WinChar& ch = chars[loc.character];
+    if (c == ' ') {
+        const bool prev_bold = loc.character > 0 && chars[loc.character - 1].is_bold;
+        const bool next_bold = loc.character + 1 < chars.size() && chars[loc.character + 1].is_bold;
+        if (prev_bold || next_bold) ch.is_bold = true;
+    } else {
+        ch.is_bold = true;
+    }
+    ch.color = color;
+    return true;
 }
 
 // Ligature / presentation-form expansion + whitespace normalization, matching
@@ -586,8 +607,24 @@ void WinTextExtractor::add_char(int unicode, float x, float y, float adv, float 
 #include "../include/stb/stb_image.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
+#if defined(WINNERZ_USE_ZLIB) || defined(__EMSCRIPTEN__)
+#include <zlib.h>
+static unsigned char* winnerz_png_compress(unsigned char* data, int len, int* out_len, int) {
+    if (len < 0) return nullptr;
+    uLongf size = compressBound(static_cast<uLong>(len));
+    if (size > static_cast<uLongf>(INT_MAX)) return nullptr;
+    auto* out = static_cast<unsigned char*>(std::malloc(size));
+    if (!out) return nullptr;
+    if (compress2(out, &size, data, static_cast<uLong>(len), 1) != Z_OK) {
+        std::free(out);
+        return nullptr;
+    }
+    *out_len = static_cast<int>(size);
+    return out;
+}
+#define STBIW_ZLIB_COMPRESS winnerz_png_compress
+#endif
 #include "../include/stb/stb_image_write.h"
-#include "../include/stb/base64.hpp"
 
 #include "miniz.h"
 #include "lcms2.h"
@@ -599,12 +636,58 @@ static void write_png_data_to_vector(void *context, void *data, int size) {
     vec->insert(vec->end(), bytes, bytes + size);
 }
 
+static void invert_image_bytes(uint8_t* data, size_t size) {
+    size_t i = 0;
+#if defined(WINNERZ_IMAGE_SSE2)
+    const __m128i mask = _mm_set1_epi8(static_cast<char>(0xff));
+    for (; size - i >= 16; i += 16) {
+        auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i), _mm_xor_si128(v, mask));
+    }
+#endif
+    for (; i < size; ++i) data[i] = static_cast<uint8_t>(255 - data[i]);
+}
+
 void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
-    if (!img.stream_ptr || img.stream_ptr->empty()) return;
+    if (!img.metadata_only && (!img.stream_ptr || img.stream_ptr->empty())) return;
+    if (!encode_image_data) {
+        page.blocks.push_back({BlockType::IMAGE, bbox, {}, {}, "png", img.width, img.height, img.color_space, img.decode});
+        cur_block = nullptr;
+        cur_line = nullptr;
+        return;
+    }
     
+    // Preserve an ordinary JPEG stream without decoding and re-encoding it.
+    // Masks, non-default Decode arrays and non-device color spaces still use
+    // the conversion path below so the returned image retains its appearance.
+    const bool device_rgb = img.color_space == "DeviceRGB" || img.color_space == "/DeviceRGB";
+    const bool device_gray = img.color_space == "DeviceGray" || img.color_space == "/DeviceGray";
+    const size_t components = device_rgb ? 3 : (device_gray ? 1 : 0);
+    bool identity_decode = img.decode.empty();
+    if (components && img.decode.size() == components * 2) {
+        identity_decode = true;
+        for (size_t c = 0; c < components; ++c) {
+            if (img.decode[2 * c] != 0.0f || img.decode[2 * c + 1] != 1.0f) {
+                identity_decode = false;
+                break;
+            }
+        }
+    }
+    if (img.jpeg_passthrough_safe && img.filter == "DCTDecode" && components && identity_decode &&
+        img.bits_per_component == 8 && !img.image_mask &&
+        img.mask_obj_id <= 0 && img.smask_obj_id <= 0 && !img.smask_ptr &&
+        img.mask_color_key.empty() && img.smask_in_data == 0 &&
+        img.stream_ptr->size() >= 3 && (*img.stream_ptr)[0] == 0xff &&
+        (*img.stream_ptr)[1] == 0xd8 && (*img.stream_ptr)[2] == 0xff) {
+        page.blocks.push_back({BlockType::IMAGE, bbox, {}, *img.stream_ptr, "jpeg",
+                               img.width, img.height, img.color_space, img.decode});
+        cur_block = nullptr;
+        cur_line = nullptr;
+        return;
+    }
+
     int w = img.width;
     int h = img.height;
-    std::string base64_data = "";
     std::string ext = "png";
     
     std::vector<uint8_t> png_data;
@@ -633,9 +716,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
 #if WINNERZ_USE_LCMS2
                 // LCMS2 expects standard CMYK (255 = 100% ink)
                 if (inverted_cmyk) {
-                    for (size_t i = 0; i < (size_t)(w * h * 4); i++) {
-                        pixels[i] = 255 - pixels[i];
-                    }
+                    invert_image_bytes(pixels, static_cast<size_t>(w) * h * 4);
                 }
 
                 // We have 4 channels (CMYK). We should use LCMS2 to convert to RGB.
@@ -740,9 +821,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
 #if WINNERZ_USE_LCMS2
                 // LCMS2 expects standard CMYK (255 = 100% ink)
                 if (inverted_cmyk) {
-                    for (size_t i = 0; i < (size_t)(w * h * 4); i++) {
-                        raw_pixels[i] = 255 - raw_pixels[i];
-                    }
+                    invert_image_bytes(raw_pixels.data(), static_cast<size_t>(w) * h * 4);
                 }
 
                 // Assuming CMYK FlateDecode or Raw CMYK, we MUST convert to RGB so PPTX doesn't display corrupt colors.
@@ -787,15 +866,8 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
         }
     }
     
-    if (success && !png_data.empty()) {
-        base64_data = "data:image/png;base64," + Winnerz::base64_encode(png_data.data(), png_data.size());
-    }
-
-    if (page.blocks.empty() || page.blocks.back().type != BlockType::IMAGE) {
-        page.blocks.push_back({BlockType::IMAGE, bbox, {}, base64_data, ext, w, h, img.color_space, img.decode});
-    } else {
-        page.blocks.push_back({BlockType::IMAGE, bbox, {}, base64_data, ext, w, h, img.color_space, img.decode});
-    }
+    if (!success) png_data.clear();
+    page.blocks.push_back({BlockType::IMAGE, bbox, {}, std::move(png_data), ext, w, h, img.color_space, img.decode});
     cur_block = nullptr;
     cur_line = nullptr;
 }
@@ -883,7 +955,7 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
                 last_was_fake_bold = false;
                 return;
             }
-        } else if (check_for_fake_bold(page.blocks.empty() ? nullptr : &page.blocks.front(), page.blocks, font_name, c, p, m_size, bold, italic, color)) {
+        } else if (check_for_fake_bold(font_name, c, p, m_size, color)) {
             last_was_fake_bold = true;
             return;
         } else {
@@ -894,7 +966,7 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
     bool is_mark = is_mark_non_spacing(c);
     
     if (cur_line != nullptr && (glyph == -1 || is_mark)) {
-        WinChar wc;
+        WinChar& wc = cur_line->chars.emplace_back();
         wc.c = c; wc.bidi = bidi; wc.origin = pen; wc.size = m_size; 
         wc.color = color; wc.is_bold = bold; wc.is_italic = italic; 
         wc.is_serif = serif; wc.is_mono = mono; wc.font_name = font_name;
@@ -904,7 +976,8 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
         
         wc.quad = make_quad(pen, pen, ascender, descender, wmode);
         
-        cur_line->chars.push_back(wc);
+
+        index_last_character();
         
         expand_bbox(cur_line->bbox, wc.quad);
         if (cur_block) expand_bbox(cur_block->bbox, wc.quad);
@@ -919,8 +992,9 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
         new_para = true;
         new_line = true;
     } else {
-        float dist = std::hypot(p.x - lag_pen.x, p.y - lag_pen.y) / m_size;
-        if (dist < FAKE_BOLD_MAX_DIST && c == last_char && glyph >= 0) {
+        // Distance is only relevant when the character can be a repeated glyph.
+        if (c == last_char && glyph >= 0 &&
+            std::hypot(p.x - lag_pen.x, p.y - lag_pen.y) / m_size < FAKE_BOLD_MAX_DIST) {
             return;
         }
         
@@ -992,7 +1066,7 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
     if (glyph == -2) glyph = -1;
     
     if (c != ' ' && add_space > 0 && !inhibit_spaces) {
-        WinChar space_char;
+        WinChar& space_char = cur_line->chars.emplace_back();
         space_char.c = ' ';
         space_char.bidi = bidi;
         space_char.origin = pen; 
@@ -1010,13 +1084,14 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
         
         space_char.quad = make_quad(pen, p, ascender, descender, wmode);
         
-        cur_line->chars.push_back(space_char);
+
+        index_last_character();
         
         expand_bbox(cur_line->bbox, space_char.quad);
         if (cur_block) expand_bbox(cur_block->bbox, space_char.quad);
     }
     
-    WinChar wc;
+    WinChar& wc = cur_line->chars.emplace_back();
     wc.c = c; wc.bidi = bidi; wc.origin = p; wc.size = m_size;
     wc.color = color; wc.is_bold = bold; wc.is_italic = italic;
     wc.is_serif = serif;
@@ -1029,7 +1104,8 @@ void WinTextExtractor::add_char_imp(int c, int glyph, float adv, float matrix[6]
     
     wc.quad = make_quad(p, q, ascender, descender, wmode);
     
-    cur_line->chars.push_back(wc);
+
+    index_last_character();
     
     expand_bbox(cur_line->bbox, wc.quad);
     if (cur_block) expand_bbox(cur_block->bbox, wc.quad);

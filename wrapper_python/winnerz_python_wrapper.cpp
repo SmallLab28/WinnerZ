@@ -14,7 +14,6 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
-#include "../include/stb/base64.hpp"
 
 #if defined(__has_include)
 #if __has_include(<pybind11/pybind11.h>) && __has_include(<pybind11/stl.h>)
@@ -498,13 +497,17 @@ static void ValidatePageIndex(const std::shared_ptr<WinExtract::WinPdfDocument>&
     }
 }
 
-static ExtractedPage ExtractTextPage(
-    const std::shared_ptr<WinExtract::WinPdfDocument>& doc,
-    int page_index,
-    bool /*sort_output*/ = false,
-    const std::string& appearance_mode = "normal",
-    bool include_trace_ink_geometry = false) {
-    return doc->get_page_scene_data(page_index, appearance_mode, include_trace_ink_geometry);
+
+template<class Bytes>
+static py::bytes BytesToPy(const Bytes& bytes) {
+    if (bytes.empty()) return py::bytes("");
+    return py::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+template<class Bytes>
+static py::object OptionalBytesToPy(const Bytes& bytes) {
+    if (bytes.empty()) return py::none();
+    return BytesToPy(bytes);
 }
 
 static py::list ScenePathToPyList(const std::vector<WinExtract::WinScenePathSegment>& path) {
@@ -747,10 +750,10 @@ static py::dict PageSceneToPyDict(
         value["tint_bits_per_sample"] = cs.tint_bits_per_sample;
         value["tint_encode"] = cs.tint_encode;
         value["tint_decode"] = cs.tint_decode;
-        value["tint_samples_base64"] = cs.tint_samples.empty() ? py::none() : py::cast(Winnerz::base64_encode(cs.tint_samples.data(), static_cast<unsigned int>(cs.tint_samples.size())));
+        value["tint_samples_bytes"] = OptionalBytesToPy(cs.tint_samples);
         value["icc_profile_obj_id"] = cs.icc_profile_obj_id > 0 ? py::cast(cs.icc_profile_obj_id) : py::none();
         value["icc_profile_decoded"] = cs.icc_profile_decoded;
-        value["icc_profile_base64"] = cs.icc_profile_data.empty() ? py::none() : py::cast(Winnerz::base64_encode(cs.icc_profile_data.data(), static_cast<unsigned int>(cs.icc_profile_data.size())));
+        value["icc_profile_bytes"] = OptionalBytesToPy(cs.icc_profile_data);
         value["has_icc_rgb_profile"] = cs.has_icc_rgb_profile;
         value["icc_rgb_to_xyz"] = cs.icc_rgb_to_xyz;
         auto curve_to_py = [](const WinExtract::WinIccCurve& curve) {
@@ -781,8 +784,7 @@ static py::dict PageSceneToPyDict(
         value["destination_profile_dictionary"] = intent.destination_profile_dictionary.empty()
             ? py::none() : py::cast(intent.destination_profile_dictionary);
         value["destination_profile_decoded"] = intent.destination_profile_decoded;
-        value["destination_profile_base64"] = intent.destination_profile_data.empty()
-            ? py::none() : py::cast(Winnerz::base64_encode(intent.destination_profile_data.data(), static_cast<unsigned int>(intent.destination_profile_data.size())));
+        value["destination_profile_bytes"] = OptionalBytesToPy(intent.destination_profile_data);
         output_intents.append(std::move(value));
     }
     out["output_intents"] = std::move(output_intents);
@@ -939,9 +941,7 @@ static py::dict PageSceneToPyDict(
                 item["color_space"] = scene_item.color_space;
                 item["filter"] = scene_item.filter;
                 item["decode"] = scene_item.image_decode;
-                item["indexed_palette_base64"] = scene_item.image_indexed_palette.empty()
-                    ? py::none() : py::cast(Winnerz::base64_encode(scene_item.image_indexed_palette.data(),
-                        static_cast<unsigned int>(scene_item.image_indexed_palette.size())));
+                item["indexed_palette_bytes"] = OptionalBytesToPy(scene_item.image_indexed_palette);
                 if (scene_item.resource_obj_id > 0) {
                     item["source_object_id"] = scene_item.resource_obj_id;
                     py::dict ref;
@@ -975,8 +975,7 @@ static py::dict PageSceneToPyDict(
                 item["bits_per_component"] = scene_item.bits_per_component;
                 item["color_space"] = scene_item.color_space;
                 item["filter"] = scene_item.filter;
-                item["encoded_data_base64"] = Winnerz::base64_encode(
-                    scene_item.encoded_data.data(), static_cast<unsigned int>(scene_item.encoded_data.size()));
+                item["encoded_data_bytes"] = BytesToPy(scene_item.encoded_data);
                 break;
             case WinExtract::WinSceneItemType::SHADING:
             case WinExtract::WinSceneItemType::PATTERN:
@@ -989,8 +988,7 @@ static py::dict PageSceneToPyDict(
                 else item["resource_obj_id"] = py::none();
                 item["raw_dictionary"] = scene_item.raw_dictionary;
                 item["transform"] = scene_item.transform;
-                if (!scene_item.encoded_data.empty()) item["resource_stream_base64"] = Winnerz::base64_encode(
-                    scene_item.encoded_data.data(), static_cast<unsigned int>(scene_item.encoded_data.size()));
+                if (!scene_item.encoded_data.empty()) item["resource_stream_bytes"] = BytesToPy(scene_item.encoded_data);
                 if (scene_item.type == WinExtract::WinSceneItemType::SHADING && scene_item.resource_obj_id > 0) {
                     item["source_object_id"] = scene_item.resource_obj_id;
                     py::dict ref; ref["role"] = "shading_resource"; ref["object_id"] = scene_item.resource_obj_id;
@@ -1004,9 +1002,7 @@ static py::dict PageSceneToPyDict(
                     item["appearance_mode_fallback"] = scene_item.appearance_mode_fallback;
                     item["appearance_raw_dictionary"] = scene_item.appearance_raw_dictionary;
                     item["appearance_resources_dictionary"] = scene_item.appearance_resources_dictionary;
-                    item["appearance_stream_base64"] = scene_item.appearance_decoded_stream.empty()
-                        ? py::none() : py::cast(Winnerz::base64_encode(scene_item.appearance_decoded_stream.data(),
-                            static_cast<unsigned int>(scene_item.appearance_decoded_stream.size())));
+                    item["appearance_stream_bytes"] = OptionalBytesToPy(scene_item.appearance_decoded_stream);
                     item["appearance_bbox"] = scene_item.has_appearance_bbox
                         ? py::cast(scene_item.appearance_bbox) : py::none();
                     item["appearance_matrix"] = scene_item.has_appearance_matrix
@@ -1056,11 +1052,11 @@ static py::dict PageSceneToPyDict(
                 item["fill_pattern_name"] = scene_item.fill_pattern_name.empty() ? py::none() : py::cast(scene_item.fill_pattern_name);
                 item["fill_pattern_obj_id"] = scene_item.fill_pattern_obj_id > 0 ? py::cast(scene_item.fill_pattern_obj_id) : py::none();
                 item["fill_pattern_dictionary"] = scene_item.fill_pattern_dictionary;
-                item["fill_pattern_stream_base64"] = scene_item.fill_pattern_stream.empty() ? py::none() : py::cast(Winnerz::base64_encode(scene_item.fill_pattern_stream.data(), static_cast<unsigned int>(scene_item.fill_pattern_stream.size())));
+                item["fill_pattern_stream_bytes"] = OptionalBytesToPy(scene_item.fill_pattern_stream);
                 item["stroke_pattern_name"] = scene_item.stroke_pattern_name.empty() ? py::none() : py::cast(scene_item.stroke_pattern_name);
                 item["stroke_pattern_obj_id"] = scene_item.stroke_pattern_obj_id > 0 ? py::cast(scene_item.stroke_pattern_obj_id) : py::none();
                 item["stroke_pattern_dictionary"] = scene_item.stroke_pattern_dictionary;
-                item["stroke_pattern_stream_base64"] = scene_item.stroke_pattern_stream.empty() ? py::none() : py::cast(Winnerz::base64_encode(scene_item.stroke_pattern_stream.data(), static_cast<unsigned int>(scene_item.stroke_pattern_stream.size())));
+                item["stroke_pattern_stream_bytes"] = OptionalBytesToPy(scene_item.stroke_pattern_stream);
                 if (scene_item.fill_pattern_obj_id > 0) { py::dict ref; ref["role"] = "fill_pattern"; ref["object_id"] = scene_item.fill_pattern_obj_id; ref["resource_name"] = scene_item.fill_pattern_name; source_refs.append(std::move(ref)); }
                 if (scene_item.stroke_pattern_obj_id > 0) { py::dict ref; ref["role"] = "stroke_pattern"; ref["object_id"] = scene_item.stroke_pattern_obj_id; ref["resource_name"] = scene_item.stroke_pattern_name; source_refs.append(std::move(ref)); }
                 item["path"] = ScenePathToPyList(scene_item.path);
@@ -1163,7 +1159,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
             block_dict["width"] = block.image_width;
             block_dict["height"] = block.image_height;
             block_dict["ext"] = block.image_ext;
-            block_dict["image"] = block.image_base64;
+            block_dict["image"] = block.image_data;
             if (!block.image_color_space.empty()) {
                 block_dict["color_space"] = block.image_color_space;
             }
@@ -1306,6 +1302,19 @@ static py::object DictToRawPyDict(const ExtractedPage& extracted, int page_index
         PyDict_SetItemString(block_dict, "bbox", bbox_tuple);
         Py_DECREF(bbox_tuple);
         
+        if (block.type == WinExtract::BlockType::IMAGE) {
+            py::dict image_block = py::reinterpret_borrow<py::dict>(block_dict);
+            image_block["width"] = block.image_width;
+            image_block["height"] = block.image_height;
+            image_block["ext"] = block.image_ext;
+            image_block["image"] = BytesToPy(block.image_data);
+            image_block["lines"] = py::list();
+            if (!block.image_color_space.empty()) image_block["color_space"] = block.image_color_space;
+            if (!block.image_decode.empty()) image_block["decode_array"] = block.image_decode;
+            PyList_SET_ITEM(blocks_list, b_idx, block_dict);
+            continue;
+        }
+
         PyObject* lines_list = PyList_New(block.lines.size());
         for (size_t l_idx = 0; l_idx < block.lines.size(); ++l_idx) {
             const auto& line = block.lines[l_idx];
@@ -1558,7 +1567,7 @@ static py::object BlocksToRawPyList(const ExtractedPage& extracted, bool sort_ou
 }
 
 static std::string ExtractTextPlain(const std::shared_ptr<WinExtract::WinPdfDocument>& doc, int page_index, bool sort_output) {
-    const ExtractedPage extracted = ExtractTextPage(doc, page_index, sort_output);
+    const ExtractedPage extracted = doc->get_page_text_data(page_index, false, false);
     std::string text_out;
     text_out.reserve(8192);
 
@@ -1979,7 +1988,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, sort);
+                     extracted = self.doc->get_page_text_data(page_index, true, false);
                  }
                  auto res = DictToRawPyDict(extracted, page_index, false, sort);
                  return res;
@@ -2015,7 +2024,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, sort);
+                     extracted = self.doc->get_page_text_data(page_index, true, false);
                  }
                  auto res = DictToRawPyDict(extracted, page_index, true, sort);
                  return res;
@@ -2027,7 +2036,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, false, "normal", true);
+                     extracted = self.doc->get_page_scene_data(page_index, "normal", true);
                  }
                  return TextTraceToPyList(page_index, extracted.text_trace);
              },
@@ -2038,7 +2047,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, false, appearance_mode, true);
+                     extracted = self.doc->get_page_scene_data(page_index, appearance_mode, true);
                  }
                  return PageSceneToPyDict(self.doc, page_index, extracted);
              },
@@ -2098,7 +2107,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, sort);
+                     extracted = self.doc->get_page_text_data(page_index, false, false);
                  }
                  auto res = BlocksToRawPyList(extracted, sort);
                  return res;
@@ -2107,7 +2116,7 @@ PYBIND11_MODULE(winnerz_core, m) {
              py::arg("sort") = false)
         .def("extract_text",
              [](PyWinDocument& self, int page_index) {
-                 const ExtractedPage extracted = ExtractTextPage(self.doc, page_index);
+                 const ExtractedPage extracted = self.doc->get_page_text_data(page_index);
                  WinExtract::WinTextExtractor dev;
                  auto res = dev.get_text(extracted.page);
                  return res;
@@ -2223,7 +2232,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, sort);
+                     extracted = self.doc->get_page_text_data(page_index, true, include_chars);
                  }
                  json j = ExtractedPageToJson(extracted, page_index, include_chars, sort);
                  return j.dump();
@@ -2236,7 +2245,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                  ExtractedPage extracted;
                  {
                      py::gil_scoped_release release;
-                     extracted = ExtractTextPage(self.doc, page_index, false);
+                     extracted = self.doc->get_page_text_data(page_index);
                  }
                  json out = json::array();
                  json j = ExtractedPageToJson(extracted, page_index, false, false);
@@ -2269,7 +2278,7 @@ PYBIND11_MODULE(winnerz_core, m) {
                          while (true) {
                              int i = current_page.fetch_add(1);
                              if (i >= page_count) break;
-                             ExtractedPage extracted = ExtractTextPage(shared_doc, i, sort);
+                             ExtractedPage extracted = shared_doc->get_page_text_data(i, true, include_chars);
                              json j = ExtractedPageToJson(extracted, i, include_chars, sort);
                              page_results[i] = j.dump();
                          }

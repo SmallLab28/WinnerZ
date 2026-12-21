@@ -12,6 +12,26 @@
  *   doc.close();
  */
 
+// JSON transports binary fields as arrays. Expose them as owned Uint8Arrays
+// in the object-returning JavaScript APIs.
+const _binaryKeys = new Set([
+  'image', 'indexed_palette_bytes', 'encoded_data_bytes', 'resource_stream_bytes',
+  'appearance_stream_bytes', 'fill_pattern_stream_bytes', 'stroke_pattern_stream_bytes',
+  'tint_samples_bytes', 'icc_profile_bytes', 'destination_profile_bytes', 'program_bytes'
+]);
+function _restoreBinary(value) {
+  if (Array.isArray(value)) {
+    for (const item of value) _restoreBinary(item);
+  } else if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (_binaryKeys.has(key) && Array.isArray(child)) value[key] = Uint8Array.from(child);
+      else _restoreBinary(child);
+    }
+  }
+  return value;
+}
+
 // ─── Module loader (singleton) ────────────────────────────────────────────────
 
 let _modulePromise = null;
@@ -90,6 +110,8 @@ export class Page {
 
   /**
    * Extract text using a mode string. Python: page.get_text(mode, sort)
+   * Text modes use the native text extraction path without collecting a page scene.
+   * Dictionary modes include image data. Use get_page_scene() explicitly for paint order and graphics.
    * @param {'text'|'dict'|'rawdict'|'json'|'rawjson'|'blocks'|'paragraph'|'paragraphs'} [mode='dict']
    * @param {boolean} [sort=false]
    * @returns {string|object}
@@ -98,8 +120,8 @@ export class Page {
     const d = this._doc._raw;
     switch (mode.toLowerCase()) {
       case 'text': return d.getTextPlain(this.index, sort);
-      case 'dict': return JSON.parse(d.getDict(this.index, sort));
-      case 'rawdict': return JSON.parse(d.getRawDict(this.index, sort));
+      case 'dict': return d.getTextDictBinary(this.index, false, sort);
+      case 'rawdict': return d.getTextDictBinary(this.index, true, sort);
       case 'json': return d.getJson(this.index, false, sort);
       case 'rawjson': return d.getJson(this.index, true, sort);
       case 'blocks': return JSON.parse(d.getBlocks(this.index, sort));
@@ -111,13 +133,14 @@ export class Page {
     }
   }
 
+  /** Return source glyph trace data. This explicitly requests the native scene/trace path. */
   get_text_trace() {
     return JSON.parse(this._doc._raw.getTextTrace(this.index));
   }
 
   /** Return ordered page items; text glyphs include trace links and ink bounds. */
   get_page_scene(appearanceMode = 'normal') {
-    return JSON.parse(this._doc._raw.getPageScene(this.index, appearanceMode));
+    return _restoreBinary(JSON.parse(this._doc._raw.getPageScene(this.index, appearanceMode)));
   }
 
   /**
@@ -125,10 +148,12 @@ export class Page {
    * The raster is not split into per-item images and is intended as a visual fallback.
    */
   get_page_scene_rendered(scale = 1.0, clip = null, appearanceMode = 'normal') {
-    return this._doc._raw.getPageSceneRendered(this.index, scale, clip, appearanceMode);
+    const result = this._doc._raw.getPageSceneRendered(this.index, scale, clip, appearanceMode);
+    if (result.scene) _restoreBinary(result.scene);
+    return result;
   }
 
-  /** Return a layout tree whose chars link directly to get_text_trace() indices. */
+  /** Infer layout from text extraction without collecting a scene. Character indices can link to the trace. */
   get_page_layout() {
     return JSON.parse(this._doc._raw.getPageLayoutJson(this.index, false));
   }
@@ -381,7 +406,7 @@ export class Document {
   /** Return decoded Type 3 CharProc programs and their PDF-space metrics. */
   get_type3_charprocs(fontObjId) {
     this._assert_open();
-    return JSON.parse(this._raw.getType3CharprocsJson(fontObjId));
+    return _restoreBinary(JSON.parse(this._raw.getType3CharprocsJson(fontObjId)));
   }
 
   // ── Cache ───────────────────────────────────────────────────────────────────

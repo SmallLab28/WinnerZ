@@ -27,7 +27,6 @@
 #include "extract_text/glyph_ink_geometry.hpp"
 #include "extract_text/scene_visible_geometry.hpp"
 #include "redactor/redactor.hpp"
-#include "stb/base64.hpp"
 
 #define WINNERZ_WASM_BUILD 1
 #include "insert_text/insert.hpp"
@@ -41,7 +40,6 @@
 #include "fpdf_ppo.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb/stb_image_write.h"
-#include "stb/base64.hpp"
 #endif
 
 using json = nlohmann::json;
@@ -216,14 +214,6 @@ static std::string SpanText(const SpanCompat& s) {
 // Hàm Xóa Văn Bản Trùng Lặp (Loại bỏ Hidden/OCR text đè lên visible text)
 using ExtractedPage = WinExtract::WinExtractedPage;
 
-static ExtractedPage ExtractTextPage(
-    const std::shared_ptr<WinExtract::WinPdfDocument>& doc,
-    int page_index,
-    bool /*sort_output*/ = false,
-    const std::string& appearance_mode = "normal",
-    bool include_trace_ink_geometry = false) {
-    return doc->get_page_scene_data(page_index, appearance_mode, include_trace_ink_geometry);
-}
 
 static json ScenePathToJson(const std::vector<WinExtract::WinScenePathSegment>& path) {
     json out = json::array();
@@ -453,10 +443,10 @@ static std::string PageSceneToJson(
             {"tint_bits_per_sample", cs.tint_bits_per_sample},
             {"tint_encode", cs.tint_encode},
             {"tint_decode", cs.tint_decode},
-            {"tint_samples_base64", cs.tint_samples.empty() ? json(nullptr) : json(Winnerz::base64_encode(cs.tint_samples.data(), static_cast<unsigned int>(cs.tint_samples.size())))},
+            {"tint_samples_bytes", cs.tint_samples.empty() ? json(nullptr) : json(cs.tint_samples)},
             {"icc_profile_obj_id", cs.icc_profile_obj_id > 0 ? json(cs.icc_profile_obj_id) : json(nullptr)},
             {"icc_profile_decoded", cs.icc_profile_decoded},
-            {"icc_profile_base64", cs.icc_profile_data.empty() ? json(nullptr) : json(Winnerz::base64_encode(cs.icc_profile_data.data(), static_cast<unsigned int>(cs.icc_profile_data.size())))},
+            {"icc_profile_bytes", cs.icc_profile_data.empty() ? json(nullptr) : json(cs.icc_profile_data)},
             {"has_icc_rgb_profile", cs.has_icc_rgb_profile},
             {"icc_rgb_to_xyz", cs.icc_rgb_to_xyz},
             {"icc_trc_r", curve_json(cs.icc_trc_r)},
@@ -480,8 +470,8 @@ static std::string PageSceneToJson(
             {"destination_profile_dictionary", intent.destination_profile_dictionary.empty()
                 ? json(nullptr) : json(intent.destination_profile_dictionary)},
             {"destination_profile_decoded", intent.destination_profile_decoded},
-            {"destination_profile_base64", intent.destination_profile_data.empty()
-                ? json(nullptr) : json(Winnerz::base64_encode(intent.destination_profile_data.data(), static_cast<unsigned int>(intent.destination_profile_data.size())))}
+            {"destination_profile_bytes", intent.destination_profile_data.empty()
+                ? json(nullptr) : json(intent.destination_profile_data)}
         });
     }
     out["tagged_structure_tree_present"] = doc->has_structure_tree();
@@ -626,9 +616,8 @@ static std::string PageSceneToJson(
                 item["color_space"] = scene_item.color_space;
                 item["filter"] = scene_item.filter;
                 item["decode"] = scene_item.image_decode;
-                item["indexed_palette_base64"] = scene_item.image_indexed_palette.empty()
-                    ? json(nullptr) : json(Winnerz::base64_encode(scene_item.image_indexed_palette.data(),
-                        static_cast<unsigned int>(scene_item.image_indexed_palette.size())));
+                item["indexed_palette_bytes"] = scene_item.image_indexed_palette.empty()
+                    ? json(nullptr) : json(scene_item.image_indexed_palette);
                 if (scene_item.resource_obj_id > 0) {
                     item["source_object_id"] = scene_item.resource_obj_id;
                     item["source_refs"].push_back({
@@ -659,8 +648,7 @@ static std::string PageSceneToJson(
                 item["bits_per_component"] = scene_item.bits_per_component;
                 item["color_space"] = scene_item.color_space;
                 item["filter"] = scene_item.filter;
-                item["encoded_data_base64"] = Winnerz::base64_encode(
-                    scene_item.encoded_data.data(), static_cast<unsigned int>(scene_item.encoded_data.size()));
+                item["encoded_data_bytes"] = json(scene_item.encoded_data);
                 break;
             case WinExtract::WinSceneItemType::SHADING:
             case WinExtract::WinSceneItemType::PATTERN:
@@ -673,8 +661,7 @@ static std::string PageSceneToJson(
                     ? json(scene_item.resource_obj_id) : json(nullptr);
                 item["raw_dictionary"] = scene_item.raw_dictionary;
                 item["transform"] = scene_item.transform;
-                if (!scene_item.encoded_data.empty()) item["resource_stream_base64"] = Winnerz::base64_encode(
-                    scene_item.encoded_data.data(), static_cast<unsigned int>(scene_item.encoded_data.size()));
+                if (!scene_item.encoded_data.empty()) item["resource_stream_bytes"] = json(scene_item.encoded_data);
                 if (scene_item.type == WinExtract::WinSceneItemType::SHADING && scene_item.resource_obj_id > 0) {
                     item["source_object_id"] = scene_item.resource_obj_id;
                     item["source_refs"].push_back({{"role", "shading_resource"}, {"object_id", scene_item.resource_obj_id}, {"resource_name", scene_item.resource_name}});
@@ -687,9 +674,8 @@ static std::string PageSceneToJson(
                     item["appearance_mode_fallback"] = scene_item.appearance_mode_fallback;
                     item["appearance_raw_dictionary"] = scene_item.appearance_raw_dictionary;
                     item["appearance_resources_dictionary"] = scene_item.appearance_resources_dictionary;
-                    item["appearance_stream_base64"] = scene_item.appearance_decoded_stream.empty()
-                        ? json(nullptr) : json(Winnerz::base64_encode(scene_item.appearance_decoded_stream.data(),
-                            static_cast<unsigned int>(scene_item.appearance_decoded_stream.size())));
+                    item["appearance_stream_bytes"] = scene_item.appearance_decoded_stream.empty()
+                        ? json(nullptr) : json(scene_item.appearance_decoded_stream);
                     item["appearance_bbox"] = scene_item.has_appearance_bbox
                         ? json(scene_item.appearance_bbox) : json(nullptr);
                     item["appearance_matrix"] = scene_item.has_appearance_matrix
@@ -734,11 +720,11 @@ static std::string PageSceneToJson(
                 item["fill_pattern_name"] = scene_item.fill_pattern_name.empty() ? json(nullptr) : json(scene_item.fill_pattern_name);
                 item["fill_pattern_obj_id"] = scene_item.fill_pattern_obj_id > 0 ? json(scene_item.fill_pattern_obj_id) : json(nullptr);
                 item["fill_pattern_dictionary"] = scene_item.fill_pattern_dictionary;
-                item["fill_pattern_stream_base64"] = scene_item.fill_pattern_stream.empty() ? json(nullptr) : json(Winnerz::base64_encode(scene_item.fill_pattern_stream.data(), static_cast<unsigned int>(scene_item.fill_pattern_stream.size())));
+                item["fill_pattern_stream_bytes"] = scene_item.fill_pattern_stream.empty() ? json(nullptr) : json(scene_item.fill_pattern_stream);
                 item["stroke_pattern_name"] = scene_item.stroke_pattern_name.empty() ? json(nullptr) : json(scene_item.stroke_pattern_name);
                 item["stroke_pattern_obj_id"] = scene_item.stroke_pattern_obj_id > 0 ? json(scene_item.stroke_pattern_obj_id) : json(nullptr);
                 item["stroke_pattern_dictionary"] = scene_item.stroke_pattern_dictionary;
-                item["stroke_pattern_stream_base64"] = scene_item.stroke_pattern_stream.empty() ? json(nullptr) : json(Winnerz::base64_encode(scene_item.stroke_pattern_stream.data(), static_cast<unsigned int>(scene_item.stroke_pattern_stream.size())));
+                item["stroke_pattern_stream_bytes"] = scene_item.stroke_pattern_stream.empty() ? json(nullptr) : json(scene_item.stroke_pattern_stream);
                 if (scene_item.fill_pattern_obj_id > 0) item["source_refs"].push_back({{"role", "fill_pattern"}, {"object_id", scene_item.fill_pattern_obj_id}, {"resource_name", scene_item.fill_pattern_name}});
                 if (scene_item.stroke_pattern_obj_id > 0) item["source_refs"].push_back({{"role", "stroke_pattern"}, {"object_id", scene_item.stroke_pattern_obj_id}, {"resource_name", scene_item.stroke_pattern_name}});
                 item["path"] = ScenePathToJson(scene_item.path);
@@ -779,7 +765,8 @@ static std::string PageSceneToJson(
     return out.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
-static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, bool include_chars, bool sort_output) {
+static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, bool include_chars, bool sort_output,
+                                std::vector<const WinExtract::WinBlock*>* ordered_blocks = nullptr) {
     wz_matrix ctm = ComputePageCTM(extracted.geo);
     std::array<float, 4> crop_arr = {extracted.geo.cropbox.x0, extracted.geo.cropbox.y0, extracted.geo.cropbox.x1, extracted.geo.cropbox.y1};
     std::array<float, 4> page_bbox = wz_transform_rect(crop_arr, ctm);
@@ -810,6 +797,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
 
     json blocks_list = json::array();
     for (const auto* block_ptr : sorted_blocks) {
+        if (ordered_blocks) ordered_blocks->push_back(block_ptr);
         const auto& block = *block_ptr;
         json block_dict;
         block_dict["type"] = (block.type == WinExtract::BlockType::TEXT) ? 0 : 1;
@@ -820,7 +808,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
             block_dict["width"] = block.image_width;
             block_dict["height"] = block.image_height;
             block_dict["ext"] = block.image_ext;
-            block_dict["image"] = block.image_base64;
+            block_dict["image"] = ordered_blocks ? json(nullptr) : json(block.image_data);
             if (!block.image_color_space.empty()) {
                 block_dict["color_space"] = block.image_color_space;
             }
@@ -892,7 +880,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
 }
 
 static std::string ExtractTextPlain(const std::shared_ptr<WinExtract::WinPdfDocument>& doc, int page_index, bool sort_output) {
-    const ExtractedPage ep = ExtractTextPage(doc, page_index, sort_output);
+    const ExtractedPage ep = doc->get_page_text_data(page_index, false, false);
     wz_matrix ctm = ComputePageCTM(ep.geo);
     std::vector<const WinExtract::WinBlock*> sorted_blocks;
     for (const auto& block : ep.page.blocks) sorted_blocks.push_back(&block);
@@ -960,9 +948,25 @@ public:
         return ExtractTextPlain(doc_, i, sort);
     }
 
+    emscripten::val getTextDictBinary(int i, bool include_chars, bool sort) const {
+        checkPage(i);
+        const auto extracted = doc_->get_page_text_data(i, true, false);
+        std::vector<const WinExtract::WinBlock*> ordered_blocks;
+        const auto metadata = ExtractedPageToJson(extracted, i, include_chars, sort, &ordered_blocks);
+        auto result = emscripten::val::global("JSON").call<emscripten::val>("parse", metadata.dump());
+        auto blocks = result["blocks"];
+        for (size_t index = 0; index < ordered_blocks.size(); ++index) {
+            const auto& block = *ordered_blocks[index];
+            if (block.type != WinExtract::BlockType::IMAGE) continue;
+            auto image = block.image_data.empty() ? emscripten::val::global("Uint8Array").new_(0) : VecToVal(block.image_data);
+            blocks[index].set("image", image);
+        }
+        return result;
+    }
+
     std::string getDict(int i, bool sort = false) const {
         checkPage(i);
-        const auto ep = ExtractTextPage(doc_, i, sort);
+        const auto ep = doc_->get_page_text_data(i, true, false);
         json out = ExtractedPageToJson(ep, i, false, sort);
         return out.dump();
     }
@@ -981,19 +985,19 @@ public:
 
     std::string getRawDict(int i, bool sort = false) const {
         checkPage(i);
-        const auto ep = ExtractTextPage(doc_, i, sort);
+        const auto ep = doc_->get_page_text_data(i);
         json out = ExtractedPageToJson(ep, i, true, sort);
         return out.dump();
     }
 
     std::string getTextTrace(int i) const {
         checkPage(i);
-        const auto ep = ExtractTextPage(doc_, i, false, "normal", true);
+        const auto ep = doc_->get_page_scene_data(i, "normal", true);
         return TextTraceToJson(i, ep.text_trace);
     }
 
     std::string getPageScene(int i, const std::string& appearance_mode = "normal") const {
-        const auto ep = ExtractTextPage(doc_, i, false, appearance_mode, true);
+        const auto ep = doc_->get_page_scene_data(i, appearance_mode, true);
         return PageSceneToJson(doc_, i, ep);
     }
 
@@ -1061,7 +1065,7 @@ public:
 
     std::string getBlocks(int i, bool sort = false) const {
         checkPage(i);
-        const auto ep = ExtractTextPage(doc_, i, sort);
+        const auto ep = doc_->get_page_text_data(i, false, false);
         wz_matrix ctm = ComputePageCTM(ep.geo);
         std::vector<const WinExtract::WinBlock*> blks;
         for (const auto& b : ep.page.blocks) blks.push_back(&b);
@@ -1099,7 +1103,7 @@ public:
 
     std::string extractText(int i) const {
         checkPage(i);
-        const auto ep = ExtractTextPage(doc_, i);
+        const auto ep = doc_->get_page_text_data(i);
         WinExtract::WinTextExtractor dev;
         return dev.get_text(ep.page);
     }
@@ -1118,7 +1122,7 @@ public:
 
     std::string getJson(int i, bool include_chars = false, bool sort = false) const {
         checkPage(i);
-        json out = ExtractedPageToJson(ExtractTextPage(doc_, i, sort), i, include_chars, sort);
+        json out = ExtractedPageToJson(doc_->get_page_text_data(i, true, include_chars), i, include_chars, sort);
         return out.dump();
     }
 
@@ -1127,7 +1131,7 @@ public:
         int n = doc_->count_pages();
         std::string final_res = "[";
         for (int i = 0; i < n; ++i) {
-            json out = ExtractedPageToJson(ExtractTextPage(doc_, i, sort), i, include_chars, sort);
+            json out = ExtractedPageToJson(doc_->get_page_text_data(i, true, include_chars), i, include_chars, sort);
             final_res += out.dump();
             if (i < n - 1) final_res += ",";
         }
@@ -1185,8 +1189,7 @@ public:
     std::string getType3CharprocsJson(int font_obj_id) const {
         json out = json::array();
         for (const auto& proc : doc_->get_type3_charprocs(font_obj_id)) {
-            const std::string encoded_program = proc.decoded_program.empty() ? std::string() :
-                Winnerz::base64_encode(proc.decoded_program.data(), static_cast<unsigned int>(proc.decoded_program.size()));
+            const json encoded_program = proc.decoded_program;
             out.push_back({
                 {"font_obj_id", proc.font_object_id},
                 {"charproc_obj_id", proc.charproc_object_id},
@@ -1203,7 +1206,7 @@ public:
                 {"has_charproc", proc.has_charproc},
                 {"decoded", proc.decoded},
                 {"charproc_dictionary", proc.charproc_dictionary},
-                {"program_base64", encoded_program},
+                {"program_bytes", encoded_program},
                 {"render_status", proc.decoded ? "decoded_program_available_for_scene_interpretation" : "unsupported_or_decode_failed"}
             });
         }
@@ -1278,7 +1281,7 @@ public:
 
     std::string getImagesJson(int i) const {
         checkPage(i);
-        const auto ep = ExtractTextPage(doc_, i, false);
+        const auto ep = doc_->get_page_text_data(i);
         json out = json::array();
         json j = ExtractedPageToJson(ep, i, false, false);
         if (j.contains("blocks")) {
@@ -1789,6 +1792,7 @@ EMSCRIPTEN_BINDINGS(winnerz) {
         .function("clearPageCache", &WasmDocument::clearPageCache)
         .function("pageRect", &WasmDocument::pageRect)
         .function("getTextPlain", &WasmDocument::getTextPlain)
+        .function("getTextDictBinary", &WasmDocument::getTextDictBinary)
         .function("getDict", &WasmDocument::getDict)
         .function("getParagraphsJson", &WasmDocument::getParagraphsJson)
         .function("getPageLayoutJson", &WasmDocument::getPageLayoutJson)

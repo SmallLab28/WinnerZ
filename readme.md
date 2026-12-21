@@ -23,6 +23,42 @@ The library initializes the C++ binary through `_load_core()`. This system provi
 *   **Self-Healing**: If a truncated binary is detected (e.g., due to an interrupted build or copy), `_try_repair_truncated_core_binary()` attempts to restore it from other valid candidate binaries in the directory.
 *   **Diagnostic Reporting**: Generates detailed error messages specifying binary ABI mismatches (e.g., `GLIBC` mismatches) or binary sizes to accelerate debugging.
 
+## Text and scene extraction
+
+Text extraction and scene collection are separate native paths. `get_text()` and `get_all_dicts_json()` use `get_page_text_data()` with scene collection disabled. Paragraph and layout inference also use the text path. Dictionary modes still include images and therefore may decode image data.
+
+`get_page_scene()` explicitly collects ordered graphics and glyph scene data. `get_page_scene_rendered()` also requests a page-level graphics raster. `get_text_trace()` currently uses the scene/trace path to obtain glyph placement data. The two paths share the PDF interpreter and resource loading.
+
+Python usage
+
+```python
+import winnerz
+
+doc = winnerz.open("example.pdf")
+page = doc[0]
+text = page.get_text("text")
+data = page.get_text("dict")
+paragraphs = page.get_text("paragraph")
+scene = page.get_page_scene()  # only when scene data is needed
+doc.close()
+```
+
+JavaScript/WASM usage
+
+```js
+import { open } from './winnerz_wrapper.js';
+
+const doc = await open(pdfBytes);
+const page = doc[0];
+const text = page.get_text('text');
+const data = page.get_text('dict');
+const paragraphs = page.get_text('paragraph');
+const scene = page.get_page_scene(); // only when scene data is needed
+doc.close();
+```
+
+The JavaScript document also exposes `doc.get_text(pageIndex, mode, sort)` and `doc.get_page_scene(pageIndex, appearanceMode)`. No scene option is needed for ordinary text extraction.
+
 ## PDF Recovery
 
 `Document(path_or_bytes)` first tries to open the input with WinnerZ's C++ core. If the core cannot open it or detects encryption, the Python wrapper uses PDFium to import the pages into a new PDF, then opens that PDF with WinnerZ. Path inputs are repaired into a temporary file that is removed when the document closes; byte inputs are repaired in memory. If PDFium is unavailable or cannot import the document, opening raises an error.
@@ -63,6 +99,23 @@ These functions execute sequentially.
 *   `winnerz.open(path_or_bytes)`: The recommended global method to open a PDF. Path inputs use a file-signature cache to avoid redundant initialization; byte inputs are opened directly and are not cached.
 *   `winnerz.preload_fonts(fonts_dir)`: Legacy compatibility function; currently a no-op because the core caches fonts automatically.
 *   `winnerz.measure_text_width(text, font_path, font_size, is_bold=False, is_italic=False)`: Measures text width with the native font shaping code.
+
+### Binary data
+
+`get_text("dict")` and `get_text("rawdict")` include image data by default.
+Python exposes each image block's `image` as `bytes`. The JavaScript object
+API exposes it as a `Uint8Array`. Image data is encoded in the format named
+by the block's `ext` field, currently PNG for extracted image blocks.
+
+Scene binary fields use names such as `encoded_data_bytes`,
+`resource_stream_bytes`, and `icc_profile_bytes`. Type 3 programs use
+`program` in Python and `program_bytes` in JavaScript. These replace the
+previous Base64 fields.
+
+JSON cannot represent native byte buffers. Explicit JSON APIs represent
+binary data as arrays of integers from 0 to 255. In Python, use
+`bytes(block["image"])` after parsing JSON when a byte buffer is needed.
+Returning images increases extraction time and memory usage.
 
 ## Class Reference
 

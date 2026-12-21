@@ -52,7 +52,7 @@ export interface WasmBlock {
   width?: number;     // type 1
   height?: number;    // type 1
   ext?: string;       // type 1
-  image?: string;     // type 1
+  image?: Uint8Array; // type 1
 }
 
 export interface WasmPageDict {
@@ -370,23 +370,23 @@ export type PageSceneItem =
       resource_mask_obj_id: number | null; image_mask: boolean; image_interpolate: boolean;
       image_smask_in_data: number; image_mask_color_key: number[];
       width: number; height: number; bits_per_component: number; color_space: string; filter: string;
-      decode: number[]; indexed_palette_base64: string | null;
+      decode: number[]; indexed_palette_bytes: Uint8Array | null;
       transform: [number, number, number, number, number, number]
     })
   | (PageSceneItemBase & {
       type: 'inline_image'; transform: [number, number, number, number, number, number];
       raw_dictionary: string; width: number; height: number; bits_per_component: number;
-      color_space: string; filter: string; encoded_data_base64: string;
+      color_space: string; filter: string; encoded_data_bytes: Uint8Array;
     })
   | (PageSceneItemBase & {
       type: 'shading' | 'pattern' | 'annotation'; resource_kind: string; resource_name: string;
       resource_obj_id: number | null; raw_dictionary: string; transform: [number, number, number, number, number, number];
-      resource_stream_base64?: string;
+      resource_stream_bytes?: Uint8Array;
       annotation_obj_id?: number; appearance_obj_id?: number | null; subtype?: string;
       appearance_mode?: 'normal' | 'rollover' | 'down' | '';
       appearance_mode_requested?: 'normal' | 'rollover' | 'down'; appearance_mode_fallback?: boolean;
       appearance_raw_dictionary?: string; appearance_resources_dictionary?: string;
-      appearance_stream_base64?: string | null;
+      appearance_stream_bytes?: Uint8Array | null;
       appearance_stream_decoded?: boolean;
       appearance_bbox?: [number, number, number, number] | null;
       appearance_matrix?: [number, number, number, number, number, number] | null;
@@ -402,9 +402,9 @@ export type PageSceneItem =
       line_width: number | null; line_cap: number; line_join: number; miter_limit: number;
       dash_phase: number; dashes: number[]; path: PageScenePathCommand[];
       fill_pattern_name?: string | null; fill_pattern_obj_id?: number | null;
-      fill_pattern_dictionary?: string; fill_pattern_stream_base64?: string | null;
+      fill_pattern_dictionary?: string; fill_pattern_stream_bytes?: Uint8Array | null;
       stroke_pattern_name?: string | null; stroke_pattern_obj_id?: number | null;
-      stroke_pattern_dictionary?: string; stroke_pattern_stream_base64?: string | null;
+      stroke_pattern_dictionary?: string; stroke_pattern_stream_bytes?: Uint8Array | null;
     });
 
 export interface PageScene {
@@ -446,7 +446,7 @@ export interface PageOutputIntent {
   destination_profile_object_id: number | null;
   destination_profile_dictionary: string | null;
   destination_profile_decoded: boolean;
-  destination_profile_base64: string | null;
+  destination_profile_bytes: Uint8Array | null;
 }
 
 export interface PageColorSpaceDefinition {
@@ -468,11 +468,11 @@ export interface PageColorSpaceDefinition {
   tint_bits_per_sample: number;
   tint_encode: number[];
   tint_decode: number[];
-  tint_samples_base64: string | null;
+  tint_samples_bytes: Uint8Array | null;
   icc_profile_obj_id: number | null;
   icc_profile_decoded: boolean;
   /** ICC profile data is decoded when possible; otherwise this contains the original stream bytes. */
-  icc_profile_base64: string | null;
+  icc_profile_bytes: Uint8Array | null;
   has_icc_rgb_profile: boolean;
   icc_rgb_to_xyz: number[];
   icc_trc_r: {type: number; gamma: number; table: number[]};
@@ -511,7 +511,7 @@ export interface Type3CharProc {
   decoded: boolean;
   charproc_dictionary: string;
   program?: Uint8Array;
-  program_base64?: string;
+  program_bytes?: Uint8Array;
   render_status: 'decoded_program_available_for_scene_interpretation' | 'unsupported_or_decode_failed';
 }
 
@@ -735,10 +735,14 @@ export declare class Page {
   readonly number: number;
   readonly rect: PageRect;
 
+  /** Text extraction without collecting the page scene. Dictionary modes include images. */
   get_text(mode?: 'text' | 'dict' | 'rawdict' | 'json' | 'rawjson' | 'blocks' | 'paragraph' | 'paragraphs', sort?: boolean): string | WasmPageDict | WasmSimpleBlock[] | TextParagraph[];
+  /** Explicitly collects the native scene/trace path for glyph placements. */
   get_text_trace(): GlyphTrace[];
+  /** Collect ordered graphics and glyph scene data on demand. */
   get_page_scene(appearanceMode?: 'normal' | 'rollover' | 'down'): PageScene;
   get_page_scene_rendered(scale?: number, clip?: [number, number, number, number] | null, appearanceMode?: 'normal' | 'rollover' | 'down'): PageSceneRendered;
+  /** Infer layout from the text extraction path. */
   get_page_layout(): PageLayout;
   get_page_geometry(): PageGeometry;
   get_page_font_basenames(): WasmFontBasenameMap;

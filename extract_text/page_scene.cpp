@@ -1,5 +1,6 @@
 #include "pdf_engine.hpp"
 #include "glyph_ink_geometry.hpp"
+#include "glyph_deduplication.hpp"
 #include "page_layout_mode.hpp"
 #include "paragraph_mode.hpp"
 #include "scene_visible_geometry.hpp"
@@ -11,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace WinExtract {
@@ -260,38 +261,34 @@ bool annotation_appearance_placement(const WinPageAnnotation& annotation,
 }
 
 void remove_duplicate_text(WinPage& page) {
-    struct CharNode { const WinChar* ch; float x; float y; float size; };
-    std::vector<CharNode> nodes;
-    for (auto& block : page.blocks) {
+    std::vector<DuplicateGlyphPosition> glyphs;
+    for (const auto& block : page.blocks) {
         if (block.type != BlockType::TEXT) continue;
-        for (auto& line : block.lines) {
-            for (auto& ch : line.chars) {
+        for (const auto& line : block.lines) {
+            for (const auto& ch : line.chars) {
                 if (ch.c == ' ' || ch.is_synthetic) continue;
-                nodes.push_back({&ch, ch.origin.x, ch.origin.y, ch.size});
+                glyphs.push_back({ch.c, ch.origin.x, ch.origin.y, ch.size});
             }
         }
     }
+    const auto removed = find_duplicate_glyphs(glyphs);
+    if (std::find(removed.begin(), removed.end(), 1) == removed.end()) return;
 
-    std::unordered_set<const WinChar*> duplicates;
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        if (duplicates.count(nodes[i].ch)) continue;
-        for (size_t j = i + 1; j < nodes.size(); ++j) {
-            if (duplicates.count(nodes[j].ch) || nodes[i].ch->c != nodes[j].ch->c) continue;
-            const float dx = nodes[i].x - nodes[j].x;
-            const float dy = nodes[i].y - nodes[j].y;
-            if (std::abs(dx) < nodes[i].size * 0.1f &&
-                std::abs(dy) < nodes[i].size * 0.1f) {
-                duplicates.insert(nodes[j].ch);
-            }
-        }
-    }
-    if (duplicates.empty()) return;
-
+    // The flags follow the same traversal order as glyphs. Compact each line
+    // directly, avoiding a second hash table of character addresses.
+    size_t index = 0;
     for (auto& block : page.blocks) {
         if (block.type != BlockType::TEXT) continue;
         for (auto& line : block.lines) {
-            line.chars.erase(std::remove_if(line.chars.begin(), line.chars.end(),
-                [&](const WinChar& ch) { return duplicates.count(&ch) != 0; }), line.chars.end());
+            size_t out = 0;
+            for (size_t i = 0; i < line.chars.size(); ++i) {
+                auto& ch = line.chars[i];
+                const bool eligible = ch.c != ' ' && !ch.is_synthetic;
+                if (eligible && removed[index++]) continue;
+                if (out != i) line.chars[out] = std::move(ch);
+                ++out;
+            }
+            line.chars.resize(out);
         }
         block.lines.erase(std::remove_if(block.lines.begin(), block.lines.end(), [](const WinLine& line) {
             for (const auto& ch : line.chars) if (ch.c != ' ' && !ch.is_synthetic) return false;
@@ -305,7 +302,51 @@ void remove_duplicate_text(WinPage& page) {
 
 } // namespace
 
-WinExtractedPage WinPdfDocument::get_page_scene_data(int page_idx,
+WinExtractedPage WinPdfDocument::get_page_text_data(int page_idx, bool encode_image_data, bool collect_text_trace) {
+    if (page_idx < 0 || page_idx >= count_pages())
+        throw std::out_of_range("page_index out of range");
+
+    const std::vector<uint8_t> stream = get_page_content_with_sources(page_idx);
+    const WinFontUnicodeMap font_unicode_map = get_page_font_unicode_map(page_idx);
+    const WinFontWidthMap font_width_map = get_page_font_width_map(page_idx);
+    const WinFontCodeBytesMap font_code_bytes_map = get_page_font_code_bytes_map(page_idx);
+    const WinFontCodeSpaceMap font_codespace_map = get_page_font_codespace_map(page_idx);
+    const WinFontMatrixMap font_matrix_map = get_page_font_matrix_map(page_idx);
+    const WinFontVerticalMetricsMap font_vertical_metrics_map = get_page_font_vertical_metrics_map(page_idx);
+    const WinFontW2Map font_w2_map = get_page_font_w2_map(page_idx);
+    const WinColorSpaceMap color_space_map = get_page_color_space_map(page_idx);
+    const WinExtGStateMap ext_gstate_map = get_page_ext_gstate_map(page_idx);
+    const WinPagePaintResourceMap shading_map = get_page_shading_map(page_idx);
+    const WinPagePaintResourceMap pattern_map = get_page_pattern_map(page_idx);
+    const WinType3CharProcMap type3_charproc_map = get_page_type3_charprocs_map(page_idx);
+    const auto form_xobject_map = get_page_form_xobject_map(page_idx);
+    const auto image_xobject_map = get_page_image_xobject_map(page_idx, encode_image_data, encode_image_data);
+    const WinPageGeometry geo = get_page_geometry(page_idx);
+
+    WinTextExtractor dev;
+    dev.collect_styles = true;
+    dev.collect_scene = false;
+    dev.collect_text_trace = collect_text_trace;
+    dev.encode_image_data = encode_image_data;
+    dev.begin_page(geo.mediabox.x1 - geo.mediabox.x0, geo.mediabox.y1 - geo.mediabox.y0);
+    WinPdfInterpreter::run(stream, dev, font_unicode_map, font_width_map,
+        font_code_bytes_map, font_codespace_map, font_matrix_map,
+        font_vertical_metrics_map, font_w2_map, color_space_map,
+        form_xobject_map, image_xobject_map, nullptr, 0, &geo.mediabox,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &ext_gstate_map, nullptr, nullptr, -1, &shading_map, &pattern_map,
+        &type3_charproc_map);
+
+    WinExtractedPage extracted;
+    extracted.text_trace = dev.take_text_trace();
+    extracted.page = dev.finish_page();
+    extracted.geo = geo;
+
+    remove_duplicate_text(extracted.page);
+    return extracted;
+}
+
+WinExtractedPage WinPdfDocument::get_page_extracted_data(int page_idx,
                                                      const std::string& appearance_mode,
                                                      bool include_trace_ink_geometry) {
     if (page_idx < 0 || page_idx >= count_pages())
@@ -342,7 +383,7 @@ WinExtractedPage WinPdfDocument::get_page_scene_data(int page_idx,
         &type3_charproc_map);
 
     WinExtractedPage extracted;
-    extracted.text_trace = dev.text_trace();
+    extracted.text_trace = dev.take_text_trace();
     extracted.page = dev.finish_page();
     extracted.geo = geo;
 
@@ -421,7 +462,7 @@ WinExtractedPage WinPdfDocument::get_page_scene_data(int page_idx,
                     &geo.mediabox, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     &ext_gstate_map, nullptr, nullptr, selected->object_id, &shading_map, &pattern_map,
                     &type3_charproc_map);
-                appearance_trace = appearance_dev.text_trace();
+                appearance_trace = appearance_dev.take_text_trace();
                 appearance_page = appearance_dev.finish_page();
                 appearance_invoked = true;
                 item.appearance_interpreted = true;
@@ -492,6 +533,12 @@ WinExtractedPage WinPdfDocument::get_page_scene_data(int page_idx,
     return extracted;
 }
 
+WinExtractedPage WinPdfDocument::get_page_scene_data(int page_idx,
+                                                    const std::string& appearance_mode,
+                                                    bool include_trace_ink_geometry) {
+    return get_page_extracted_data(page_idx, appearance_mode, include_trace_ink_geometry);
+}
+
 bool WinPdfDocument::get_page_scene_rendered_data(int page_idx,
                                                    float scale,
                                                    const std::array<float, 4>* clip,
@@ -508,20 +555,20 @@ bool WinPdfDocument::get_page_scene_rendered_data(int page_idx,
 }
 
 std::string WinPdfDocument::get_page_paragraphs_json(int page_idx, bool sort_output) {
-    const WinExtractedPage extracted = get_page_scene_data(page_idx);
+    const WinExtractedPage extracted = get_page_text_data(page_idx);
     const auto input = PageLayoutMode::BuildPageDict(extracted, page_idx, sort_output);
     return ParagraphMode::Build(input).dump();
 }
 
 std::string WinPdfDocument::get_page_layout_json(int page_idx, bool sort_output) {
-    const WinExtractedPage extracted = get_page_scene_data(page_idx);
+    const WinExtractedPage extracted = get_page_text_data(page_idx);
     const auto input = PageLayoutMode::BuildPageDict(extracted, page_idx, sort_output);
     const auto paragraphs = ParagraphMode::Build(input);
     return PageLayoutMode::Build(input, page_idx, has_structure_tree(), paragraphs).dump();
 }
 
 std::string WinPdfDocument::get_page_paragraphs_with_layout_json(int page_idx, bool sort_output) {
-    const WinExtractedPage extracted = get_page_scene_data(page_idx);
+    const WinExtractedPage extracted = get_page_text_data(page_idx);
     const auto input = PageLayoutMode::BuildPageDict(extracted, page_idx, sort_output);
     const auto paragraphs = ParagraphMode::Build(input);
     const auto layout = PageLayoutMode::Build(input, page_idx, has_structure_tree(), paragraphs);

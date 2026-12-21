@@ -352,6 +352,7 @@ class Page:
         return self.index
 
     def get_text(self, mode="dict", sort=False):
+        """Extract text without collecting a page scene. Dictionary modes include images."""
         mode = mode.lower()
 
         if mode == "dict":
@@ -378,7 +379,7 @@ class Page:
             )
         if mode in ("paragraph", "paragraphs"):
             import json
-            result = self.doc._core_doc.get_page_paragraphs_with_layout_json(self.index, sort)
+            result = self.doc._core_doc.get_paragraphs_with_layout_json(self.index, sort)
             return json.loads(result)
         if mode == "text":
             if hasattr(self.doc._core_doc, "get_text_plain"):
@@ -392,7 +393,7 @@ class Page:
         raise ValueError("Unsupported text mode: {}".format(mode))
 
     def get_text_trace(self):
-        """Return per-glyph placements, trace indices, and estimated/exact ink bounds."""
+        """Return glyph placements and ink bounds using the native scene/trace path."""
         return self.doc._core_doc.get_text_trace(self.index)
 
     def get_page_scene(self, appearance_mode="normal"):

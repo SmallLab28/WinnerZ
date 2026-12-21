@@ -990,7 +990,6 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             bool clipped = false;
             bool cid_fallback = false;
             int trace_index = -1;
-            WinTextTraceGlyph trace;
         };
 
         auto code_in_codespace = [](uint32_t code_value, int nbytes, const std::vector<WinCodeSpaceRange>& ranges) {
@@ -1021,23 +1020,10 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 return false;
             }
 
-            std::vector<int> clean;
-            clean.reserve(seq.size());
-            for (int cp : seq) {
-                if (is_valid_scalar(cp)) {
-                    clean.push_back(cp);
-                }
-            }
-
-            if (clean.empty()) {
-                // Same guard: only fall back to raw code if printable.
-                if (is_printable_fallback(code)) {
-                    clean.push_back(code);
-                }
-                seq.swap(clean);
-                return false;
-            }
-            seq.swap(clean);
+            // Filter in place to avoid allocating a second sequence per glyph.
+            seq.erase(std::remove_if(seq.begin(), seq.end(),
+                [&](int cp) { return !is_valid_scalar(cp); }), seq.end());
+            if (seq.empty() && is_printable_fallback(code)) seq.push_back(code);
             return false;
         };
 
@@ -1190,54 +1176,68 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                     m, glyph_adv, st.wmode, active_ascender, active_descender, current_clip_box);
             }            
             std::vector<int> unicode_seq;
+            int single_unicode = 0;
             if (active_font_map) {
                 auto it = active_font_map->find(code);
                 if (it != active_font_map->end()) {
-                    unicode_seq = it->second;
-
-
-                    for (int& ucs : unicode_seq) {
-                        if (ucs >= 8 && ucs <= 13) {
-                            ucs = ' ';
-                        }
+                    const auto& mapping = it->second;
+                    // Most PDF glyphs map to a single scalar. Keep it inline
+                    // and use the full sequence path for complex mappings.
+                    if (mapping.size() == 1) {
+                        const int cp = mapping[0];
+                        if (cp >= 8 && cp <= 13) single_unicode = ' ';
+                        else if ((cp >= 32 && cp <= 127) ||
+                                 (cp >= 160 && cp <= 0x10FFFF &&
+                                  !(cp >= 0xD800 && cp <= 0xDFFF)))
+                            single_unicode = cp;
                     }
+                    if (single_unicode == 0) {
+                        unicode_seq = mapping;
 
-                    bool has_invalid = false;
-                    for (int& ucs : unicode_seq) {
-                        if (ucs >= 128 && ucs <= 159) {
-                            static const unsigned short win_ansi_to_unicode[32] = {
-                                0x20AC, 0x0000, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
-                                0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x0000, 0x017D, 0x0000,
-                                0x0000, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-                                0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x0000, 0x017E, 0x0178
-                            };
-                            unsigned short mapped = win_ansi_to_unicode[ucs - 128];
-                            if (mapped != 0) ucs = mapped;
+
+                        for (int& ucs : unicode_seq) {
+                            if (ucs >= 8 && ucs <= 13) {
+                                ucs = ' ';
+                            }
                         }
 
-                        if (ucs >= 0 && ucs < 32 && ucs != 9 && ucs != 10 && ucs != 13) {
-                            has_invalid = true;
-                            break;
+                        bool has_invalid = false;
+                        for (int& ucs : unicode_seq) {
+                            if (ucs >= 128 && ucs <= 159) {
+                                static const unsigned short win_ansi_to_unicode[32] = {
+                                    0x20AC, 0x0000, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+                                    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x0000, 0x017D, 0x0000,
+                                    0x0000, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+                                    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x0000, 0x017E, 0x0178
+                                };
+                                unsigned short mapped = win_ansi_to_unicode[ucs - 128];
+                                if (mapped != 0) ucs = mapped;
+                            }
+
+                            if (ucs >= 0 && ucs < 32 && ucs != 9 && ucs != 10 && ucs != 13) {
+                                has_invalid = true;
+                                break;
+                            }
                         }
-                    }
-                    if (has_invalid) {
-                        unicode_seq.clear();
+                        if (has_invalid) {
+                            unicode_seq.clear();
+                        }
                     }
                 }
             }
 
             bool cid_fallback = false;
 
-            if (unicode_seq.empty()) {
+            if (single_unicode == 0 && unicode_seq.empty()) {
                 // Only use raw glyph code as fallback when it is a printable
                 // Unicode scalar. Subset fonts reuse control-char slots (0x01-0x1F)
                 // as internal glyph codes; pushing those values raw causes ◆ output.
                 if (code >= 32 && code <= 0x10FFFF &&
                     !(code >= 0xD800 && code <= 0xDFFF)) {
-                    unicode_seq.push_back(code);
+                    single_unicode = code;
                 }
                 cid_fallback = false;
-            } else {
+            } else if (single_unicode == 0) {
                 cid_fallback = sanitize_unicode_sequence(code, unicode_seq);
             }
 
@@ -1281,7 +1281,7 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             }
 
             TextGlyphItem item;
-            item.primary = unicode_seq.empty() ? 0 : unicode_seq.front();
+            item.primary = single_unicode ? single_unicode : (unicode_seq.empty() ? 0 : unicode_seq.front());
             item.unicode_seq = std::move(unicode_seq);
             item.adv = adv_unscaled;
             item.m[0] = m[0]; item.m[1] = m[1]; item.m[2] = m[2];
@@ -1289,116 +1289,122 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             item.clipped = glyph_clipped;
             item.cid_fallback = cid_fallback;
 
-            item.trace.pdf_char_code = code;
-            item.trace.unicode = item.unicode_seq;
-            item.trace.font_resource = st.font_resource;
-            item.trace.font_name = st.font_name;
-            for (int k = 0; k < 6; ++k) {
-                item.trace.text_matrix[static_cast<size_t>(k)] = text_matrix_before[k];
-                item.trace.ctm[static_cast<size_t>(k)] = ctm[k];
-                item.trace.glyph_matrix[static_cast<size_t>(k)] = m[k];
-            }
-            item.trace.tj_adjustments_before = std::move(pending_tj_adjustments);
-            pending_tj_adjustments.clear();
-            item.trace.font_size = fs;
-            item.trace.ascender = active_ascender;
-            item.trace.descender = active_descender;
-            item.trace.natural_advance_em = glyph_adv;
-            item.trace.char_spacing = st.char_spacing;
-            item.trace.word_spacing = st.word_spacing;
-            item.trace.horizontal_scaling = st.h_scale;
-            item.trace.text_rise = rise;
-            item.trace.writing_mode = st.wmode;
-            item.trace.text_render_mode = text_render_mode;
-            item.trace.stroke_line_width = current_line_width;
-            item.trace.stroke_miter_limit = current_scene_state.miter_limit;
-            item.trace.rendering_intent = current_scene_state.rendering_intent;
-            item.trace.flatness_tolerance = current_scene_state.flatness_tolerance;
-            item.trace.fill_color = current_fill_color;
-            item.trace.stroke_color = current_stroke_color;
-            item.trace.fill_color_space = current_scene_state.fill_color_space.empty() ? color_space_label(current_fill_space.kind) : current_scene_state.fill_color_space;
-            item.trace.fill_color_components = current_scene_state.fill_color_components;
-            item.trace.stroke_color_space = current_scene_state.stroke_color_space.empty() ? color_space_label(current_stroke_space.kind) : current_scene_state.stroke_color_space;
-            item.trace.stroke_color_components = current_scene_state.stroke_color_components;
-            item.trace.marked_content_tags = current_scene_state.marked_content_tags;
-            item.trace.marked_content_id = current_scene_state.marked_content_id;
-            item.trace.optional_content_name = current_scene_state.optional_content_name;
-            item.trace.optional_content_obj_id = current_scene_state.optional_content_obj_id;
-            item.trace.optional_content_dictionary = current_scene_state.optional_content_dictionary;
-            item.trace.fill_alpha = current_scene_state.fill_alpha;
-            item.trace.stroke_alpha = current_scene_state.stroke_alpha;
-            item.trace.alpha_is_shape = current_scene_state.alpha_is_shape;
-            item.trace.text_knockout = current_scene_state.text_knockout;
-            item.trace.blend_mode = current_scene_state.blend_mode;
-            item.trace.blend_mode_raw = current_scene_state.blend_mode_raw;
-            item.trace.soft_mask_mode = current_scene_state.soft_mask_mode;
-            item.trace.soft_mask_obj_id = current_scene_state.soft_mask_obj_id;
-            item.trace.soft_mask_dictionary = current_scene_state.soft_mask_dictionary;
-            item.trace.soft_mask_transfer_obj_id = current_scene_state.soft_mask_transfer_obj_id;
-            item.trace.soft_mask_background = current_scene_state.soft_mask_background;
-            item.trace.overprint_fill = current_scene_state.overprint_fill;
-            item.trace.overprint_stroke = current_scene_state.overprint_stroke;
-            item.trace.overprint_mode = current_scene_state.overprint_mode;
-            item.trace.has_overprint_fill = current_scene_state.has_overprint_fill;
-            item.trace.has_overprint_stroke = current_scene_state.has_overprint_stroke;
-            item.trace.has_overprint_mode = current_scene_state.has_overprint_mode;
-            item.trace.transparency_group_obj_id = current_scene_state.transparency_group_obj_id;
-            item.trace.transparency_group_color_space = current_scene_state.transparency_group_color_space;
-            item.trace.transparency_group_dictionary = current_scene_state.transparency_group_dictionary;
-            item.trace.transparency_group_isolated = current_scene_state.transparency_group_isolated;
-            item.trace.transparency_group_knockout = current_scene_state.transparency_group_knockout;
-            item.trace.has_transparency_group = current_scene_state.has_transparency_group;
-            item.trace.actual_text = current_scene_state.actual_text;
-            item.trace.word_space = is_word_space;
-            item.trace.clipped = glyph_clipped;
-            item.trace.has_clip_box = clip_has_box;
-            item.trace.clip_box = current_clip_box;
-            item.trace.clip_paths = current_clip_paths;
-            const float dx_text = tx * text_matrix_before[0] + ty * text_matrix_before[2];
-            const float dy_text = tx * text_matrix_before[1] + ty * text_matrix_before[3];
-            item.trace.advance_x = dx_text * ctm[0] + dy_text * ctm[2];
-            item.trace.advance_y = dx_text * ctm[1] + dy_text * ctm[3];
-            {
-                const float x0 = m[4];
-                const float y0 = m[5];
-                const float x1 = x0 + item.trace.advance_x;
-                const float y1 = y0 + item.trace.advance_y;
-                Vec2 up;
-                Vec2 down;
-                if (st.wmode == 1) {
-                    up = {m[0], m[1]};
-                    down = {0.0f, 0.0f};
-                } else {
-                    up = {m[2] * active_ascender, m[3] * active_ascender};
-                    down = {m[2] * active_descender, m[3] * active_descender};
+            int glyph_trace_index = -1;
+            if (extractor.collect_text_trace) {
+                WinTextTraceGlyph trace;
+                trace.pdf_char_code = code;
+                trace.unicode = item.unicode_seq;
+                if (single_unicode) trace.unicode.push_back(single_unicode);
+                trace.font_resource = st.font_resource;
+                trace.font_name = st.font_name;
+                for (int k = 0; k < 6; ++k) {
+                    trace.text_matrix[static_cast<size_t>(k)] = text_matrix_before[k];
+                    trace.ctm[static_cast<size_t>(k)] = ctm[k];
+                    trace.glyph_matrix[static_cast<size_t>(k)] = m[k];
                 }
-                item.trace.quad.ul = {x0 + up.x, y0 + up.y};
-                item.trace.quad.ur = {x1 + up.x, y1 + up.y};
-                item.trace.quad.ll = {x0 + down.x, y0 + down.y};
-                item.trace.quad.lr = {x1 + down.x, y1 + down.y};
-                const auto& q = item.trace.quad;
-                item.trace.quad_bbox = {
-                    (std::min)({q.ul.x, q.ur.x, q.ll.x, q.lr.x}),
-                    (std::min)({q.ul.y, q.ur.y, q.ll.y, q.lr.y}),
-                    (std::max)({q.ul.x, q.ur.x, q.ll.x, q.lr.x}),
-                    (std::max)({q.ul.y, q.ur.y, q.ll.y, q.lr.y})};
-                item.trace.baseline_end = {x1, y1};
-                const float advance_len = std::hypot(item.trace.advance_x, item.trace.advance_y);
-                if (advance_len > 0.0001f) {
-                    item.trace.direction = {item.trace.advance_x / advance_len,
-                                            item.trace.advance_y / advance_len};
-                } else {
-                    const float axis_x = st.wmode == 1 ? -m[2] : m[0];
-                    const float axis_y = st.wmode == 1 ? -m[3] : m[1];
-                    const float axis_len = std::hypot(axis_x, axis_y);
-                    if (axis_len > 0.0001f) {
-                        item.trace.direction = {axis_x / axis_len, axis_y / axis_len};
+                trace.tj_adjustments_before = std::move(pending_tj_adjustments);
+                pending_tj_adjustments.clear();
+                trace.font_size = fs;
+                trace.ascender = active_ascender;
+                trace.descender = active_descender;
+                trace.natural_advance_em = glyph_adv;
+                trace.char_spacing = st.char_spacing;
+                trace.word_spacing = st.word_spacing;
+                trace.horizontal_scaling = st.h_scale;
+                trace.text_rise = rise;
+                trace.writing_mode = st.wmode;
+                trace.text_render_mode = text_render_mode;
+                trace.stroke_line_width = current_line_width;
+                trace.stroke_miter_limit = current_scene_state.miter_limit;
+                trace.rendering_intent = current_scene_state.rendering_intent;
+                trace.flatness_tolerance = current_scene_state.flatness_tolerance;
+                trace.fill_color = current_fill_color;
+                trace.stroke_color = current_stroke_color;
+                trace.fill_color_space = current_scene_state.fill_color_space.empty() ? color_space_label(current_fill_space.kind) : current_scene_state.fill_color_space;
+                trace.fill_color_components = current_scene_state.fill_color_components;
+                trace.stroke_color_space = current_scene_state.stroke_color_space.empty() ? color_space_label(current_stroke_space.kind) : current_scene_state.stroke_color_space;
+                trace.stroke_color_components = current_scene_state.stroke_color_components;
+                trace.marked_content_tags = current_scene_state.marked_content_tags;
+                trace.marked_content_id = current_scene_state.marked_content_id;
+                trace.optional_content_name = current_scene_state.optional_content_name;
+                trace.optional_content_obj_id = current_scene_state.optional_content_obj_id;
+                trace.optional_content_dictionary = current_scene_state.optional_content_dictionary;
+                trace.fill_alpha = current_scene_state.fill_alpha;
+                trace.stroke_alpha = current_scene_state.stroke_alpha;
+                trace.alpha_is_shape = current_scene_state.alpha_is_shape;
+                trace.text_knockout = current_scene_state.text_knockout;
+                trace.blend_mode = current_scene_state.blend_mode;
+                trace.blend_mode_raw = current_scene_state.blend_mode_raw;
+                trace.soft_mask_mode = current_scene_state.soft_mask_mode;
+                trace.soft_mask_obj_id = current_scene_state.soft_mask_obj_id;
+                trace.soft_mask_dictionary = current_scene_state.soft_mask_dictionary;
+                trace.soft_mask_transfer_obj_id = current_scene_state.soft_mask_transfer_obj_id;
+                trace.soft_mask_background = current_scene_state.soft_mask_background;
+                trace.overprint_fill = current_scene_state.overprint_fill;
+                trace.overprint_stroke = current_scene_state.overprint_stroke;
+                trace.overprint_mode = current_scene_state.overprint_mode;
+                trace.has_overprint_fill = current_scene_state.has_overprint_fill;
+                trace.has_overprint_stroke = current_scene_state.has_overprint_stroke;
+                trace.has_overprint_mode = current_scene_state.has_overprint_mode;
+                trace.transparency_group_obj_id = current_scene_state.transparency_group_obj_id;
+                trace.transparency_group_color_space = current_scene_state.transparency_group_color_space;
+                trace.transparency_group_dictionary = current_scene_state.transparency_group_dictionary;
+                trace.transparency_group_isolated = current_scene_state.transparency_group_isolated;
+                trace.transparency_group_knockout = current_scene_state.transparency_group_knockout;
+                trace.has_transparency_group = current_scene_state.has_transparency_group;
+                trace.actual_text = current_scene_state.actual_text;
+                trace.word_space = is_word_space;
+                trace.clipped = glyph_clipped;
+                trace.has_clip_box = clip_has_box;
+                trace.clip_box = current_clip_box;
+                trace.clip_paths = current_clip_paths;
+                const float dx_text = tx * text_matrix_before[0] + ty * text_matrix_before[2];
+                const float dy_text = tx * text_matrix_before[1] + ty * text_matrix_before[3];
+                trace.advance_x = dx_text * ctm[0] + dy_text * ctm[2];
+                trace.advance_y = dx_text * ctm[1] + dy_text * ctm[3];
+                {
+                    const float x0 = m[4];
+                    const float y0 = m[5];
+                    const float x1 = x0 + trace.advance_x;
+                    const float y1 = y0 + trace.advance_y;
+                    Vec2 up;
+                    Vec2 down;
+                    if (st.wmode == 1) {
+                        up = {m[0], m[1]};
+                        down = {0.0f, 0.0f};
+                    } else {
+                        up = {m[2] * active_ascender, m[3] * active_ascender};
+                        down = {m[2] * active_descender, m[3] * active_descender};
                     }
+                    trace.quad.ul = {x0 + up.x, y0 + up.y};
+                    trace.quad.ur = {x1 + up.x, y1 + up.y};
+                    trace.quad.ll = {x0 + down.x, y0 + down.y};
+                    trace.quad.lr = {x1 + down.x, y1 + down.y};
+                    const auto& q = trace.quad;
+                    trace.quad_bbox = {
+                        (std::min)({q.ul.x, q.ur.x, q.ll.x, q.lr.x}),
+                        (std::min)({q.ul.y, q.ur.y, q.ll.y, q.lr.y}),
+                        (std::max)({q.ul.x, q.ur.x, q.ll.x, q.lr.x}),
+                        (std::max)({q.ul.y, q.ur.y, q.ll.y, q.lr.y})};
+                    trace.baseline_end = {x1, y1};
+                    const float advance_len = std::hypot(trace.advance_x, trace.advance_y);
+                    if (advance_len > 0.0001f) {
+                        trace.direction = {trace.advance_x / advance_len,
+                                                trace.advance_y / advance_len};
+                    } else {
+                        const float axis_x = st.wmode == 1 ? -m[2] : m[0];
+                        const float axis_y = st.wmode == 1 ? -m[3] : m[1];
+                        const float axis_len = std::hypot(axis_x, axis_y);
+                        if (axis_len > 0.0001f) {
+                            trace.direction = {axis_x / axis_len, axis_y / axis_len};
+                        }
+                    }
+                    trace.has_quad = true;
                 }
-                item.trace.has_quad = true;
+                extractor.set_source_content_obj_id(current_source_content_obj_id);
+                glyph_trace_index = extractor.add_text_trace_glyph(std::move(trace));
+
             }
-            extractor.set_source_content_obj_id(current_source_content_obj_id);
-            const int glyph_trace_index = extractor.add_text_trace_glyph(item.trace);
             item.trace_index = glyph_trace_index;
 
             // Type 3 fonts define each glyph as a small PDF graphics program.
@@ -2014,11 +2020,19 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                         
                         Rect bbox = {min_x, min_y, max_x, max_y};
                         
+                        WinImageXObject resolved_image;
+                        const WinImageXObject* image = &iit->second;
+                        if (image->load_stream) {
+                            resolved_image = *image;
+                            resolved_image.load_stream(resolved_image);
+                            resolved_image.load_stream = {};
+                            image = &resolved_image;
+                        }
                         extractor.set_source_content_obj_id(current_source_content_obj_id);
-                        extractor.add_scene_image(xobj_name, iit->second, bbox, ctm,
+                        extractor.add_scene_image(xobj_name, *image, bbox, ctm,
                                                   clip_has_box, current_clip_box,
                                                   current_clip_paths, current_scene_state);
-                        extractor.add_image(bbox, iit->second);
+                        extractor.add_image(bbox, *image);
                     }
                 }
                 
@@ -2565,7 +2579,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             if (item.type == PdfToken::Type::String) {
                 emit_text(item.bytes);
             } else if (item.type == PdfToken::Type::Number) {
-                        pending_tj_adjustments.push_back(static_cast<float>(item.number));
+                if (extractor.collect_text_trace)
+                    pending_tj_adjustments.push_back(static_cast<float>(item.number));
                 float tadj = static_cast<float>(-item.number * st.font_size * 0.001);
                 if (st.wmode == 0) {
                     const float tx = tadj * (st.h_scale / 100.0f);

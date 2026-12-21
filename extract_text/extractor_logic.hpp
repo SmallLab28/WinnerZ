@@ -3,6 +3,8 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <utility>
+#include "glyph_position_index.hpp"
 
 namespace WinExtract {
 
@@ -382,7 +384,7 @@ struct WinBlock {
     std::vector<WinLine> lines;
     
     // Image specific fields
-    std::string image_base64;
+    std::vector<uint8_t> image_data;
     std::string image_ext;
     int image_width = 0;
     int image_height = 0;
@@ -440,7 +442,7 @@ public:
                         const WinSceneGraphicsState& graphics_state,
                         const float path_source_ctm[6]);
 
-    int add_text_trace_glyph(const WinTextTraceGlyph& glyph);
+    int add_text_trace_glyph(WinTextTraceGlyph glyph);
     int active_text_trace_index() const { return active_text_trace_index_; }
     void set_active_text_trace_index(int index) { active_text_trace_index_ = index; }
     void add_scene_operator_diagnostic(const std::string& code,
@@ -455,6 +457,7 @@ public:
                                const float transform[6]);
     void end_scene_invocation(int invocation_id);
     const std::vector<WinTextTraceGlyph>& text_trace() const { return text_trace_glyphs; }
+    std::vector<WinTextTraceGlyph> take_text_trace() { return std::move(text_trace_glyphs); }
     void set_source_content_obj_id(int object_id) { current_source_content_obj_id = object_id; }
 
     WinPage finish_page();
@@ -473,6 +476,9 @@ public:
     // If true, run the fake-bold detection pass (scans previously emitted chars
     // on the page for overlaid duplicate glyphs). 
     bool collect_styles = true;
+    bool collect_scene = true;
+    bool collect_text_trace = true;
+    bool encode_image_data = true;
     // Whether to attempt to join hyphenated words across lines.
     bool dehyphenate = true;
 
@@ -482,6 +488,13 @@ private:
                       int wmode, int bidi, bool force_new_line, float ascender, float descender, bool is_synthetic_space,
                       int text_trace_index);
     void stamp_scene_item(WinPageSceneItem& item);
+    void index_last_character();
+    bool check_for_fake_bold(const std::string& font_name, int c, Vec2 p,
+                             float size, uint32_t color);
+    struct GlyphLocation { size_t block, line, character; };
+    bool fake_bold_index_dirty_ = false;
+    GlyphPositionIndex fake_bold_index_;
+    std::vector<GlyphLocation> fake_bold_locations_;
 
     WinPage page;
     WinBlock* cur_block;

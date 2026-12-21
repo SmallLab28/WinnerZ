@@ -175,6 +175,9 @@ struct WinImageXObject {
     // /Mask color-key ranges, when /Mask is an array rather than an image ref.
     std::vector<float> mask_color_key;
     bool stream_decoded = false;
+    bool jpeg_passthrough_safe = false;
+    bool metadata_only = false;
+    std::function<void(WinImageXObject&)> load_stream;
     WinImageMaskXObject mask_image;
     WinImageMaskXObject soft_mask_image;
     std::shared_ptr<const std::vector<uint8_t>> stream_ptr;
@@ -240,8 +243,8 @@ using WinFormXObjectMap = std::unordered_map<std::string, WinFormXObject>;
 
 
 struct WinPdfObject {
-    int id;
-    int gen;
+    int id = 0;
+    int gen = 0;
     std::string dict;
     std::string body;
     std::vector<uint8_t> stream;
@@ -363,13 +366,18 @@ public:
     WinExtGStateMap get_page_ext_gstate_map(int page_idx);
     WinPagePaintResourceMap get_page_shading_map(int page_idx);
     WinPagePaintResourceMap get_page_pattern_map(int page_idx);
-    std::vector<WinPageAnnotation> get_page_annotations(int page_idx);
+    std::vector<WinPageAnnotation> get_page_annotations(int page_idx, bool include_structure = true);
     std::shared_ptr<const WinFormXObjectMap> get_page_form_xobject_map(int page_idx);
-    std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx);
+    std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx, bool decode_images = true, bool lazy_images = false);
     WinPageGeometry   get_page_geometry(int page_idx);
     WinExtractedPage get_page_scene_data(int page_idx,
                                          const std::string& appearance_mode = "normal",
                                          bool include_trace_ink_geometry = false);
+    WinExtractedPage get_page_extracted_data(int page_idx,
+                                            const std::string& appearance_mode = "normal",
+                                            bool include_trace_ink_geometry = false);
+    WinExtractedPage get_page_text_data(int page_idx, bool encode_image_data = true,
+                                        bool collect_text_trace = true);
     std::string get_page_paragraphs_json(int page_idx, bool sort_output = false);
     std::string get_page_layout_json(int page_idx, bool sort_output = false);
     std::string get_page_paragraphs_with_layout_json(int page_idx, bool sort_output = false);
@@ -474,6 +482,9 @@ private:
     std::unordered_map<int, WinFontVerticalMetrics> cached_vertical_metrics_maps;
     std::unordered_map<int, std::shared_ptr<const WinW2MetricsMap>> cached_w2_maps;
     std::unordered_map<int, std::shared_ptr<const std::vector<uint8_t>>> cached_decoded_streams;
+    std::unordered_map<int, WinImageMaskXObject> cached_image_masks;
+    std::unordered_map<int, std::shared_ptr<const WinImageXObjectMap>> cached_page_image_metadata_maps;
+    std::unordered_map<int, std::shared_ptr<const WinImageXObjectMap>> cached_page_lazy_image_maps;
     std::unordered_map<int, std::shared_ptr<const WinFormXObjectMap>> cached_page_xobject_maps;
     std::unordered_map<std::string, std::shared_ptr<const WinFormXObjectMap>> cached_resource_xobject_maps;
     std::unordered_map<int, WinExtGStateMap> cached_page_ext_gstate_maps;
