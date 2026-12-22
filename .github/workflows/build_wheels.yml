@@ -24,7 +24,7 @@ jobs:
             cibw_archs: "ARM64"
           - os: macos-26-intel
             cibw_archs: "x86_64"
-          - os: macos-15
+          - os: macos-latest
             cibw_archs: "arm64"
 
     steps:
