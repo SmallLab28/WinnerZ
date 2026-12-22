@@ -848,6 +848,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
                 std::snprintf(color_buf, sizeof(color_buf), "#%06X", span.color & 0xFFFFFF);
                 span_dict["color"] = std::string(color_buf);
                 span_dict["flags"] = SpanFlags(span);
+                span_dict["bidi"] = span.bidi;
 
                 if (include_chars) {
                     json chars_list = json::array();

@@ -159,6 +159,23 @@ struct WinImageMaskXObject {
     std::shared_ptr<const std::vector<uint8_t>> stream_ptr;
 };
 
+struct WinImageEncodingCacheBudget {
+    std::mutex mutex;
+    size_t cached_bytes = 0;
+    size_t max_bytes = 32u * 1024u * 1024u;
+};
+
+struct WinImageEncodedData {
+    std::mutex mutex;
+    std::shared_ptr<WinImageEncodingCacheBudget> budget;
+    std::vector<uint8_t> bytes;
+    std::string extension;
+    int width = 0;
+    int height = 0;
+    bool ready = false;
+    bool disabled = false;
+};
+
 struct WinImageXObject {
     int obj_id = -1;
     int smask_obj_id = -1;
@@ -175,6 +192,9 @@ struct WinImageXObject {
     // /Mask color-key ranges, when /Mask is an array rather than an image ref.
     std::vector<float> mask_color_key;
     bool stream_decoded = false;
+    // The stream has had all filters before a final DCTDecode filter applied,
+    // and still contains JPEG bytes for the image decoder.
+    bool dct_encoded_after_filters = false;
     bool jpeg_passthrough_safe = false;
     bool metadata_only = false;
     std::function<void(WinImageXObject&)> load_stream;
@@ -183,6 +203,9 @@ struct WinImageXObject {
     std::shared_ptr<const std::vector<uint8_t>> stream_ptr;
     std::shared_ptr<const std::vector<uint8_t>> smask_ptr;
     std::vector<uint8_t> indexed_palette;
+    // Shared by copies of the same resource map so repeated placements can
+    // reuse the converted image payload without keeping an unbounded cache.
+    std::shared_ptr<WinImageEncodedData> encoded_data_cache;
 };
 
 using WinImageXObjectMap = std::unordered_map<std::string, WinImageXObject>;
@@ -368,7 +391,13 @@ public:
     WinPagePaintResourceMap get_page_pattern_map(int page_idx);
     std::vector<WinPageAnnotation> get_page_annotations(int page_idx, bool include_structure = true);
     std::shared_ptr<const WinFormXObjectMap> get_page_form_xobject_map(int page_idx);
-    std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx, bool decode_images = true, bool lazy_images = false);
+    std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx,
+                                                                         bool decode_images = true,
+                                                                         bool lazy_images = false);
+    std::shared_ptr<const WinImageXObjectMap> get_page_image_xobject_map(int page_idx,
+                                                                         bool decode_images,
+                                                                         bool lazy_images,
+                                                                         bool text_extraction);
     WinPageGeometry   get_page_geometry(int page_idx);
     WinExtractedPage get_page_scene_data(int page_idx,
                                          const std::string& appearance_mode = "normal",
@@ -482,10 +511,18 @@ private:
     std::unordered_map<int, WinFontVerticalMetrics> cached_vertical_metrics_maps;
     std::unordered_map<int, std::shared_ptr<const WinW2MetricsMap>> cached_w2_maps;
     std::unordered_map<int, std::shared_ptr<const std::vector<uint8_t>>> cached_decoded_streams;
+    std::set<int> cached_dct_encoded_streams;
+    std::unordered_map<std::string, std::shared_ptr<WinImageEncodedData>> cached_encoded_image_payloads;
+    std::shared_ptr<WinImageEncodingCacheBudget> image_encoding_cache_budget =
+        std::make_shared<WinImageEncodingCacheBudget>();
     std::unordered_map<int, WinImageMaskXObject> cached_image_masks;
     std::unordered_map<int, std::shared_ptr<const WinImageXObjectMap>> cached_page_image_metadata_maps;
+    std::unordered_map<int, std::shared_ptr<const WinImageXObjectMap>> cached_page_text_image_metadata_maps;
     std::unordered_map<int, std::shared_ptr<const WinImageXObjectMap>> cached_page_lazy_image_maps;
     std::unordered_map<int, std::shared_ptr<const WinFormXObjectMap>> cached_page_xobject_maps;
+    std::unordered_map<int, std::string> cached_page_resources_dicts;
+    std::unordered_map<int, WinPageGeometry> cached_page_geometries;
+    std::unordered_map<int, std::map<std::string, int>> cached_page_font_name_ids;
     std::unordered_map<std::string, std::shared_ptr<const WinFormXObjectMap>> cached_resource_xobject_maps;
     std::unordered_map<int, WinExtGStateMap> cached_page_ext_gstate_maps;
     std::unordered_map<int, WinPagePaintResourceMap> cached_page_shading_maps;
@@ -499,6 +536,7 @@ private:
 
     void parse_xref();
     std::vector<uint8_t> get_page_content_impl(int page_idx, bool include_source_markers);
+    const std::string& get_page_resources_dictionary(int page_idx);
     WinExtGStateMap parse_ext_gstate_map_from_resources(const std::string& resources_dict);
     WinPagePaintResourceMap parse_page_paint_resources(const std::string& resources_dict,
                                                        const std::string& resource_key);

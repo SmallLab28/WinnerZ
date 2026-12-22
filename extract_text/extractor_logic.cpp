@@ -71,7 +71,8 @@ static bool plausible_bullet(int c) {
 }
 
 static bool is_mark_non_spacing(int c) {
-    return ucdn_get_general_category(c) == UCDN_GENERAL_CATEGORY_MN;
+    // ASCII has no non-spacing marks.
+    return c >= 0x80 && ucdn_get_general_category(c) == UCDN_GENERAL_CATEGORY_MN;
 }
 
 static void merge_rect(Rect& dst, const Rect& src, bool& has_value) {
@@ -648,6 +649,69 @@ static void invert_image_bytes(uint8_t* data, size_t size) {
     for (; i < size; ++i) data[i] = static_cast<uint8_t>(255 - data[i]);
 }
 
+#if !WINNERZ_USE_LCMS2
+static void convert_cmyk_to_rgb_fallback(const uint8_t* source,
+                                         uint8_t* destination,
+                                         size_t pixel_count,
+                                         bool inverted_cmyk) {
+    size_t i = 0;
+#if defined(WINNERZ_IMAGE_SSE2)
+    const __m128i byte_mask = _mm_set1_epi32(0xff);
+    const __m128 scale = _mm_set1_ps(255.0f);
+    const __m128 one = _mm_set1_ps(1.0f);
+    for (; pixel_count - i >= 4; i += 4) {
+        // Four packed CMYK pixels are read as four 32-bit lanes.
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + i * 4));
+        const __m128 c = _mm_div_ps(_mm_cvtepi32_ps(_mm_and_si128(packed, byte_mask)), scale);
+        const __m128 m = _mm_div_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(packed, 8), byte_mask)), scale);
+        const __m128 y = _mm_div_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(packed, 16), byte_mask)), scale);
+        const __m128 k = _mm_div_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(packed, 24), byte_mask)), scale);
+
+        __m128 r, g, b;
+        if (inverted_cmyk) {
+            r = _mm_mul_ps(_mm_mul_ps(scale, c), k);
+            g = _mm_mul_ps(_mm_mul_ps(scale, m), k);
+            b = _mm_mul_ps(_mm_mul_ps(scale, y), k);
+        } else {
+            const __m128 inv_c = _mm_sub_ps(one, c);
+            const __m128 inv_m = _mm_sub_ps(one, m);
+            const __m128 inv_y = _mm_sub_ps(one, y);
+            const __m128 inv_k = _mm_sub_ps(one, k);
+            r = _mm_mul_ps(_mm_mul_ps(scale, inv_c), inv_k);
+            g = _mm_mul_ps(_mm_mul_ps(scale, inv_m), inv_k);
+            b = _mm_mul_ps(_mm_mul_ps(scale, inv_y), inv_k);
+        }
+
+        int red[4], green[4], blue[4];
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(red), _mm_cvttps_epi32(r));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(green), _mm_cvttps_epi32(g));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(blue), _mm_cvttps_epi32(b));
+        for (size_t lane = 0; lane < 4; ++lane) {
+            destination[(i + lane) * 3 + 0] = static_cast<uint8_t>(red[lane]);
+            destination[(i + lane) * 3 + 1] = static_cast<uint8_t>(green[lane]);
+            destination[(i + lane) * 3 + 2] = static_cast<uint8_t>(blue[lane]);
+        }
+    }
+#endif
+    for (; i < pixel_count; ++i) {
+        const float c = source[i * 4 + 0] / 255.0f;
+        const float m = source[i * 4 + 1] / 255.0f;
+        const float y = source[i * 4 + 2] / 255.0f;
+        const float k = source[i * 4 + 3] / 255.0f;
+
+        if (inverted_cmyk) {
+            destination[i * 3 + 0] = static_cast<uint8_t>(255.0f * c * k);
+            destination[i * 3 + 1] = static_cast<uint8_t>(255.0f * m * k);
+            destination[i * 3 + 2] = static_cast<uint8_t>(255.0f * y * k);
+        } else {
+            destination[i * 3 + 0] = static_cast<uint8_t>(255.0f * (1.0f - c) * (1.0f - k));
+            destination[i * 3 + 1] = static_cast<uint8_t>(255.0f * (1.0f - m) * (1.0f - k));
+            destination[i * 3 + 2] = static_cast<uint8_t>(255.0f * (1.0f - y) * (1.0f - k));
+        }
+    }
+}
+#endif
+
 void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
     if (!img.metadata_only && (!img.stream_ptr || img.stream_ptr->empty())) return;
     if (!encode_image_data) {
@@ -656,6 +720,44 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
         cur_line = nullptr;
         return;
     }
+
+    const auto encoded_cache = img.encoded_data_cache;
+    std::unique_lock<std::mutex> encoded_cache_lock;
+    bool can_cache_encoded_data = false;
+    if (encoded_cache) {
+        encoded_cache_lock = std::unique_lock<std::mutex>(encoded_cache->mutex);
+        if (encoded_cache->ready) {
+            page.blocks.push_back({BlockType::IMAGE, bbox, {}, encoded_cache->bytes,
+                                   encoded_cache->extension, encoded_cache->width,
+                                   encoded_cache->height, img.color_space, img.decode});
+            cur_block = nullptr;
+            cur_line = nullptr;
+            return;
+        }
+        can_cache_encoded_data = !encoded_cache->disabled;
+        if (!can_cache_encoded_data) encoded_cache_lock.unlock();
+    }
+
+    auto cache_encoded_data = [&](const std::vector<uint8_t>& bytes,
+                                  const std::string& extension,
+                                  int width,
+                                  int height) {
+        if (bytes.empty() || !can_cache_encoded_data || !encoded_cache_lock.owns_lock()) return;
+        const auto budget = encoded_cache->budget;
+        if (budget) {
+            std::lock_guard<std::mutex> budget_lock(budget->mutex);
+            if (bytes.size() > budget->max_bytes - (std::min)(budget->cached_bytes, budget->max_bytes)) {
+                encoded_cache->disabled = true;
+                return;
+            }
+            budget->cached_bytes += bytes.size();
+        }
+        encoded_cache->bytes = bytes;
+        encoded_cache->extension = extension;
+        encoded_cache->width = width;
+        encoded_cache->height = height;
+        encoded_cache->ready = true;
+    };
     
     // Preserve an ordinary JPEG stream without decoding and re-encoding it.
     // Masks, non-default Decode arrays and non-device color spaces still use
@@ -679,6 +781,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
         img.mask_color_key.empty() && img.smask_in_data == 0 &&
         img.stream_ptr->size() >= 3 && (*img.stream_ptr)[0] == 0xff &&
         (*img.stream_ptr)[1] == 0xd8 && (*img.stream_ptr)[2] == 0xff) {
+        cache_encoded_data(*img.stream_ptr, "jpeg", img.width, img.height);
         page.blocks.push_back({BlockType::IMAGE, bbox, {}, *img.stream_ptr, "jpeg",
                                img.width, img.height, img.color_space, img.decode});
         cur_block = nullptr;
@@ -693,7 +796,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
     std::vector<uint8_t> png_data;
     bool success = false;
     
-    if (img.filter == "DCTDecode") {
+    if (img.dct_encoded_after_filters || img.filter == "DCTDecode") {
         // Decode JPEG natively using stb_image
         int req_comp = 3; 
         // For CMYK JPEG, stb_image might load it as 4 channels, or we might need to handle it.
@@ -738,22 +841,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
                 success = true;
 #else
                 std::vector<uint8_t> rgb_pixels(w * h * 3);
-                for (size_t i = 0; i < (size_t)(w * h); i++) {
-                    float c = pixels[i * 4 + 0] / 255.0f;
-                    float m = pixels[i * 4 + 1] / 255.0f;
-                    float y = pixels[i * 4 + 2] / 255.0f;
-                    float k = pixels[i * 4 + 3] / 255.0f;
-                    
-                    if (inverted_cmyk) {
-                        rgb_pixels[i * 3 + 0] = (uint8_t)(255.0f * c * k);
-                        rgb_pixels[i * 3 + 1] = (uint8_t)(255.0f * m * k);
-                        rgb_pixels[i * 3 + 2] = (uint8_t)(255.0f * y * k);
-                    } else {
-                        rgb_pixels[i * 3 + 0] = (uint8_t)(255.0f * (1.0f - c) * (1.0f - k));
-                        rgb_pixels[i * 3 + 1] = (uint8_t)(255.0f * (1.0f - m) * (1.0f - k));
-                        rgb_pixels[i * 3 + 2] = (uint8_t)(255.0f * (1.0f - y) * (1.0f - k));
-                    }
-                }
+                convert_cmyk_to_rgb_fallback(pixels, rgb_pixels.data(), static_cast<size_t>(w) * h, inverted_cmyk);
                 stbi_write_png_to_func(write_png_data_to_vector, &png_data, w, h, 3, rgb_pixels.data(), w * 3);
                 success = true;
 #endif
@@ -763,7 +851,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
             }
             stbi_image_free(pixels);
         }
-    } else if (img.filter == "FlateDecode" || img.filter.empty()) {
+    } else if (img.stream_decoded || img.filter.empty()) {
         std::vector<uint8_t> raw_pixels;
         bool has_pixels = false;
         
@@ -843,22 +931,7 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
                 success = true;
 #else
                 std::vector<uint8_t> rgb_pixels(w * h * 3);
-                for (size_t i = 0; i < (size_t)(w * h); i++) {
-                    float c = raw_pixels[i * 4 + 0] / 255.0f;
-                    float m = raw_pixels[i * 4 + 1] / 255.0f;
-                    float y = raw_pixels[i * 4 + 2] / 255.0f;
-                    float k = raw_pixels[i * 4 + 3] / 255.0f;
-                    
-                    if (inverted_cmyk) {
-                        rgb_pixels[i * 3 + 0] = (uint8_t)(255.0f * c * k);
-                        rgb_pixels[i * 3 + 1] = (uint8_t)(255.0f * m * k);
-                        rgb_pixels[i * 3 + 2] = (uint8_t)(255.0f * y * k);
-                    } else {
-                        rgb_pixels[i * 3 + 0] = (uint8_t)(255.0f * (1.0f - c) * (1.0f - k));
-                        rgb_pixels[i * 3 + 1] = (uint8_t)(255.0f * (1.0f - m) * (1.0f - k));
-                        rgb_pixels[i * 3 + 2] = (uint8_t)(255.0f * (1.0f - y) * (1.0f - k));
-                    }
-                }
+                convert_cmyk_to_rgb_fallback(raw_pixels.data(), rgb_pixels.data(), static_cast<size_t>(w) * h, inverted_cmyk);
                 stbi_write_png_to_func(write_png_data_to_vector, &png_data, w, h, 3, rgb_pixels.data(), w * 3);
                 success = true;
 #endif
@@ -866,7 +939,29 @@ void WinTextExtractor::add_image(const Rect& bbox, const WinImageXObject& img) {
         }
     }
     
-    if (!success) png_data.clear();
+    if (png_data.empty() || !success) {
+        // If the JPEG layer itself is valid but pixel decoding or PNG writing
+        // failed, retain the original JPEG bytes when no PDF-side transform
+        // would be lost. This also covers a Flate -> DCT filter chain.
+        const bool can_keep_jpeg =
+            (img.jpeg_passthrough_safe || img.dct_encoded_after_filters) &&
+            components && identity_decode && img.bits_per_component == 8 &&
+            !img.image_mask && img.mask_obj_id <= 0 && img.smask_obj_id <= 0 &&
+            !img.smask_ptr && img.mask_color_key.empty() && img.smask_in_data == 0 &&
+            img.stream_ptr->size() >= 3 && (*img.stream_ptr)[0] == 0xff &&
+            (*img.stream_ptr)[1] == 0xd8 && (*img.stream_ptr)[2] == 0xff;
+        if (can_keep_jpeg) {
+            cache_encoded_data(*img.stream_ptr, "jpeg", img.width, img.height);
+            page.blocks.push_back({BlockType::IMAGE, bbox, {}, *img.stream_ptr, "jpeg",
+                                   img.width, img.height, img.color_space, img.decode});
+            cur_block = nullptr;
+            cur_line = nullptr;
+            return;
+        }
+        png_data.clear();
+    } else {
+        cache_encoded_data(png_data, ext, w, h);
+    }
     page.blocks.push_back({BlockType::IMAGE, bbox, {}, std::move(png_data), ext, w, h, img.color_space, img.decode});
     cur_block = nullptr;
     cur_line = nullptr;
@@ -1149,25 +1244,20 @@ WinPage WinTextExtractor::finish_page() {
         bool block_has_bbox = false;
 
         for (auto& line : block.lines) {
-            bool line_has_bbox = false;
             bool needs_reorder = false;
             int rtl_count = 0;
 
-            for (size_t i = 0; i < line.chars.size(); ++i) {
-                const auto& ch = line.chars[i];
-                Rect ch_bbox = {
-                    std::min({ch.quad.ll.x, ch.quad.lr.x, ch.quad.ul.x, ch.quad.ur.x}),
-                    std::min({ch.quad.ll.y, ch.quad.lr.y, ch.quad.ul.y, ch.quad.ur.y}),
-                    std::max({ch.quad.ll.x, ch.quad.lr.x, ch.quad.ul.x, ch.quad.ur.x}),
-                    std::max({ch.quad.ll.y, ch.quad.lr.y, ch.quad.ul.y, ch.quad.ur.y})
-                };
-                merge_rect(line.bbox, ch_bbox, line_has_bbox);
+            for (const auto& ch : line.chars) {
 
                 if (ch.bidi == 3) needs_reorder = true;
                 
-                int bc = ucdn_get_bidi_class(ch.c);
-                if (bc == UCDN_BIDI_CLASS_R || bc == UCDN_BIDI_CLASS_AL || bc == UCDN_BIDI_CLASS_RLE || bc == UCDN_BIDI_CLASS_RLO) {
-                    rtl_count++;
+                // ASCII code points cannot have an RTL bidi class. Avoid the
+                // Unicode table lookup on the common Latin/number path.
+                if (ch.c >= 0x80) {
+                    int bc = ucdn_get_bidi_class(ch.c);
+                    if (bc == UCDN_BIDI_CLASS_R || bc == UCDN_BIDI_CLASS_AL || bc == UCDN_BIDI_CLASS_RLE || bc == UCDN_BIDI_CLASS_RLO) {
+                        rtl_count++;
+                    }
                 }
             }
 
@@ -1218,7 +1308,6 @@ WinPage WinTextExtractor::finish_page() {
                 }
             }
 
-            if (!line_has_bbox) line.bbox = {0, 0, 0, 0};
             merge_rect(block.bbox, line.bbox, block_has_bbox);
         }
         if (!block_has_bbox) block.bbox = {0, 0, 0, 0};

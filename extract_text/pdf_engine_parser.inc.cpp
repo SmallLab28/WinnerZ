@@ -149,6 +149,35 @@ std::vector<uint8_t> WinPdfDocument::get_page_content_with_sources(int page_idx)
     return get_page_content_impl(page_idx, true);
 }
 
+const std::string& WinPdfDocument::get_page_resources_dictionary(int page_idx) {
+    static const std::string empty_resources;
+    std::lock_guard<std::recursive_mutex> lock(cache_mutex);
+    const auto cached = cached_page_resources_dicts.find(page_idx);
+    if (cached != cached_page_resources_dicts.end()) return cached->second;
+    if (page_idx < 0 || page_idx >= static_cast<int>(page_ids.size())) return empty_resources;
+
+    std::string resources_dict;
+    int node_id = page_ids[page_idx];
+    std::unordered_set<int> visited;
+    while (node_id > 0 && resources_dict.empty()) {
+        if (!visited.insert(node_id).second) break;
+        const WinPdfObject node = read_obj(node_id);
+        const int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
+        if (resources_ref > 0) {
+            const WinPdfObject resources = read_obj(resources_ref);
+            resources_dict = !resources.dict.empty()
+                ? resources.dict : extract_first_dict_fragment(resources.body);
+        }
+        if (resources_dict.empty()) {
+            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
+        }
+        if (resources_dict.empty()) node_id = parse_ref_id_after_key(node.dict, "/Parent");
+    }
+
+    const auto inserted = cached_page_resources_dicts.emplace(page_idx, std::move(resources_dict));
+    return inserted.first->second;
+}
+
 std::vector<uint8_t> WinPdfDocument::get_page_content_impl(int page_idx, bool include_source_markers) {
     if (page_idx < 0) {
         return {};
@@ -455,7 +484,24 @@ std::vector<uint8_t> WinPdfDocument::save_multiple_pages_content_incremental_to_
                     }
                 } else {
                     if (end_pos < new_dict.size() && new_dict[end_pos] == '/') ++end_pos;
-                    while (end_pos < new_dict.size() && !std::isspace(new_dict[end_pos]) && new_dict[end_pos] != '/' && new_dict[end_pos] != '>' && new_dict[end_pos] != '<' && new_dict[end_pos] != '[') ++end_pos;
+                    while (end_pos < new_dict.size() && !std::isspace(static_cast<unsigned char>(new_dict[end_pos])) && new_dict[end_pos] != '/' && new_dict[end_pos] != '>' && new_dict[end_pos] != '<' && new_dict[end_pos] != '[') ++end_pos;
+                    // Handle indirect reference values such as "/Length 60 0 R".
+                    size_t ref_pos = end_pos;
+                    while (ref_pos < new_dict.size() && std::isspace(static_cast<unsigned char>(new_dict[ref_pos]))) ++ref_pos;
+                    size_t gen_start = ref_pos;
+                    while (ref_pos < new_dict.size() && std::isdigit(static_cast<unsigned char>(new_dict[ref_pos]))) ++ref_pos;
+                    if (ref_pos > gen_start) {
+                        size_t r_pos = ref_pos;
+                        while (r_pos < new_dict.size() && std::isspace(static_cast<unsigned char>(new_dict[r_pos]))) ++r_pos;
+                        if (r_pos < new_dict.size() && new_dict[r_pos] == 'R') {
+                            const size_t after_r = r_pos + 1;
+                            if (after_r >= new_dict.size() || std::isspace(static_cast<unsigned char>(new_dict[after_r])) ||
+                                new_dict[after_r] == '/' || new_dict[after_r] == '>' || new_dict[after_r] == '<' ||
+                                new_dict[after_r] == '[' || new_dict[after_r] == ']') {
+                                end_pos = after_r;
+                            }
+                        }
+                    }
                 }
                 new_dict.erase(pos, end_pos - pos);
             }
@@ -1926,7 +1972,12 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
 
     auto fill_missing_unicode_from_freetype = [&](const WinPdfObject& font_obj,
                                                   std::unordered_map<int, std::vector<int>>& unicode_map,
-                                                  const std::map<int, std::string>& diff_names) {
+                                                  const std::map<int, std::string>& diff_names,
+                                                  const std::set<int>& candidate_codes) {
+        if (candidate_codes.empty()) {
+            return;
+        }
+
         FT_Library library = get_freetype_library();
         if (!library) {
             return;
@@ -1975,15 +2026,8 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
             }
         }
 
-        if (!face) {
-            std::vector<std::string> system_candidates = get_system_font_candidates(base_font_name);
-            for (const std::string& candidate : system_candidates) {
-                if (FT_New_Face(library, candidate.c_str(), 0, &face) == 0) {
-                    break;
-                }
-            }
-        }
-
+        // OCR must use the embedded outline for this exact glyph. A system-font
+        // substitute could turn an unrelated subset glyph into a plausible digit.
         if (!face) {
             return;
         }
@@ -2118,17 +2162,25 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
 
         int consecutive_ocr_failures = 0;
 
-        for (int code = 0; code <= max_code; ++code) {
-            FT_UInt gid = lookup_gid_for_code(code);
-            if (gid == 0) {
+        auto is_invalid_unicode = [](int c) {
+            return c <= 0 || c > 0x10FFFF || c == 0xFFFD ||
+                   (c >= 0xD800 && c <= 0xDFFF) ||
+                   (c < 32 && c != 9 && c != 10 && c != 13);
+        };
+
+        for (int code : candidate_codes) {
+            if (code < 0 || code > max_code) {
                 continue;
             }
 
-            auto it_check = unicode_map.find(code);
-            bool is_missing_in_pdf_cmap = (it_check == unicode_map.end() || it_check->second.empty() || 
-                                          (it_check->second.size() == 1 && (it_check->second[0] == 0xFFFD || it_check->second[0] == 0)));
-            if (!is_missing_in_pdf_cmap) {
-                // PDF's ToUnicode table already provides a valid mapping. Do nothing.
+            auto existing = unicode_map.find(code);
+            if (existing != unicode_map.end() && !existing->second.empty() &&
+                !(existing->second.size() == 1 && is_invalid_unicode(existing->second.front()))) {
+                continue;
+            }
+
+            FT_UInt gid = lookup_gid_for_code(code);
+            if (gid == 0) {
                 continue;
             }
 
@@ -2138,18 +2190,14 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
                 cp = unicode_it->second;
             }
 
-            auto is_invalid_cp = [](int c) {
-                return c <= 0 || c > 0x10FFFF || c == 0xFFFD || (c < 32 && c != 9 && c != 10 && c != 13);
-            };
-
-            if (is_invalid_cp(cp) && FT_HAS_GLYPH_NAMES(face)) {
+            if (is_invalid_unicode(cp) && FT_HAS_GLYPH_NAMES(face)) {
                 char glyph_name[256] = {0};
                 if (FT_Get_Glyph_Name(face, gid, glyph_name, static_cast<FT_UInt>(sizeof(glyph_name))) == 0 && glyph_name[0] != '\0') {
                     cp = glyph_name_to_unicode(std::string(glyph_name));
                 }
             }
 
-            if (is_invalid_cp(cp)) {
+            if (is_invalid_unicode(cp)) {
                 if (apply_heuristic_vni_tcvn3(base_font_name, code, cp)) {
                     // handled
                 } else if (consecutive_ocr_failures < 20) {
@@ -2169,7 +2217,7 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
                 bool should_update = false;
                 if (it == unicode_map.end() || it->second.empty()) {
                     should_update = true;
-                } else if (it->second.size() == 1 && (it->second[0] == 0xFFFD || it->second[0] == 0)) {
+                } else if (it->second.size() == 1 && is_invalid_unicode(it->second.front())) {
                     should_update = true;
                 }
                 if (should_update) {
@@ -2184,29 +2232,8 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
     };
 #endif
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-
-        if (!resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     if (resources_dict.empty()) {
         return out;
@@ -2238,6 +2265,7 @@ WinFontUnicodeMap WinPdfDocument::get_page_font_unicode_map(int page_idx) {
         const bool is_type0_subtype = (subtype == "Type0");
         const bool is_type3_subtype = is_type3_font_subtype(subtype);
         std::unordered_map<int, std::vector<int>> cmap;
+        std::set<int> micro_ocr_candidate_codes;
         std::string cid_collection;
         int cmap_ref = parse_ref_id_after_key(font_obj.dict, "/ToUnicode");
         if (cmap_ref > 0) {
@@ -2293,6 +2321,14 @@ std::string base_font_name = parse_name_value_after_key(font_obj.dict, "/BaseFon
                 }
             }
             if (has_invalid) {
+                // Preserve the code before dropping an unusable C0 mapping so
+                // the embedded-glyph OCR can repair just this entry below.
+                if (it_cmap->second.size() == 1) {
+                    const int cp = it_cmap->second.front();
+                    if (cp >= 0 && cp < 32 && cp != 9 && cp != 10 && cp != 13) {
+                        micro_ocr_candidate_codes.insert(it_cmap->first);
+                    }
+                }
                 it_cmap = cmap.erase(it_cmap);
             } else {
                 ++it_cmap;
@@ -2372,10 +2408,40 @@ std::string base_font_name = parse_name_value_after_key(font_obj.dict, "/BaseFon
         }
 
 #ifdef WINEXTRACT_USE_FREETYPE
-        // Run FreeType fallback to fill any gaps, even if the font has a partial ToUnicode cmap
-        // or a maliciously broken one.
-        // Disabled to prevent Mojibake on Windows caused by obfuscated TrueType subset cmaps
-        // fill_missing_unicode_from_freetype(font_obj, cmap, diff_names);
+        // Only attempt OCR for explicitly broken C0 mappings or unknown glyph
+        // names from /Differences. Valid ToUnicode/encoding entries remain
+        // untouched, and OCR uses only this font's embedded outline.
+        auto has_invalid_single_mapping = [](const std::unordered_map<int, std::vector<int>>& map, int code) {
+            auto found = map.find(code);
+            if (found == map.end() || found->second.empty()) return true;
+            if (found->second.size() != 1) return false;
+            const int cp = found->second.front();
+            return cp == 0 || cp == 0xFFFD ||
+                   (cp < 32 && cp != 9 && cp != 10 && cp != 13) ||
+                   (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF;
+        };
+
+        for (const auto& difference : diff_names) {
+            if (glyph_name_to_unicode(difference.second) > 0) {
+                continue;
+            }
+            const std::string lower_glyph_name = to_lower_ascii(difference.second);
+            const bool is_subset_gid_name = lower_glyph_name.size() > 3 &&
+                lower_glyph_name.compare(0, 3, "gid") == 0 &&
+                std::all_of(lower_glyph_name.begin() + 3, lower_glyph_name.end(),
+                            [](unsigned char ch) { return std::isdigit(ch) != 0; });
+            if (!is_subset_gid_name) {
+                continue;
+            }
+            if (has_invalid_single_mapping(cmap, difference.first)) {
+                micro_ocr_candidate_codes.insert(difference.first);
+            }
+        }
+
+        if (!micro_ocr_candidate_codes.empty()) {
+            fill_missing_unicode_from_freetype(
+                font_obj, cmap, diff_names, micro_ocr_candidate_codes);
+        }
 #endif
 
         if (is_type3_subtype) {
@@ -2426,29 +2492,8 @@ WinFontCodeBytesMap WinPdfDocument::get_page_font_code_bytes_map(int page_idx) {
 
     const WinFontCodeSpaceMap code_space_map = get_page_font_codespace_map(page_idx);
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-
-        if (!resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     if (resources_dict.empty()) {
         return out;
@@ -2509,29 +2554,8 @@ WinFontCodeSpaceMap WinPdfDocument::get_page_font_codespace_map(int page_idx) {
         return out;
     }
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-
-        if (!resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     if (resources_dict.empty()) {
         return out;
@@ -2625,29 +2649,8 @@ WinFontMatrixMap WinPdfDocument::get_page_font_matrix_map(int page_idx) {
         return out;
     }
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-
-        if (!resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     if (resources_dict.empty()) {
         return out;
@@ -2867,29 +2870,8 @@ WinFontVerticalMetricsMap WinPdfDocument::get_page_font_vertical_metrics_map(int
         return out;
     }
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-
-        if (!resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     if (resources_dict.empty()) {
         return out;
@@ -3405,19 +3387,7 @@ WinExtGStateMap WinPdfDocument::get_page_ext_gstate_map(int page_idx) {
     const auto cached = cached_page_ext_gstate_maps.find(page_idx);
     if (cached != cached_page_ext_gstate_maps.end()) return cached->second;
 
-    std::string resources_dict;
-    if (page_idx >= 0 && page_idx < static_cast<int>(page_ids.size())) {
-        int node_id = page_ids[page_idx];
-        std::unordered_set<int> visited;
-        while (node_id > 0 && resources_dict.empty()) {
-            if (!visited.insert(node_id).second) break;
-            const WinPdfObject node = read_obj(node_id);
-            const int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-            if (resources_ref > 0) resources_dict = read_obj(resources_ref).dict;
-            if (resources_dict.empty()) extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-            if (resources_dict.empty()) node_id = parse_ref_id_after_key(node.dict, "/Parent");
-        }
-    }
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
 
     WinExtGStateMap out = parse_ext_gstate_map_from_resources(resources_dict);
     cached_page_ext_gstate_maps[page_idx] = out;
@@ -3465,19 +3435,7 @@ WinPagePaintResourceMap WinPdfDocument::get_page_shading_map(int page_idx) {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
     const auto cached = cached_page_shading_maps.find(page_idx);
     if (cached != cached_page_shading_maps.end()) return cached->second;
-    std::string resources_dict;
-    if (page_idx >= 0 && page_idx < static_cast<int>(page_ids.size())) {
-        int node_id = page_ids[page_idx];
-        std::unordered_set<int> visited;
-        while (node_id > 0 && resources_dict.empty()) {
-            if (!visited.insert(node_id).second) break;
-            const WinPdfObject node = read_obj(node_id);
-            const int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-            if (resources_ref > 0) resources_dict = read_obj(resources_ref).dict;
-            if (resources_dict.empty()) extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-            if (resources_dict.empty()) node_id = parse_ref_id_after_key(node.dict, "/Parent");
-        }
-    }
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
     auto out = parse_page_paint_resources(resources_dict, "Shading");
     cached_page_shading_maps[page_idx] = out;
     return out;
@@ -3487,19 +3445,7 @@ WinPagePaintResourceMap WinPdfDocument::get_page_pattern_map(int page_idx) {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
     const auto cached = cached_page_pattern_maps.find(page_idx);
     if (cached != cached_page_pattern_maps.end()) return cached->second;
-    std::string resources_dict;
-    if (page_idx >= 0 && page_idx < static_cast<int>(page_ids.size())) {
-        int node_id = page_ids[page_idx];
-        std::unordered_set<int> visited;
-        while (node_id > 0 && resources_dict.empty()) {
-            if (!visited.insert(node_id).second) break;
-            const WinPdfObject node = read_obj(node_id);
-            const int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-            if (resources_ref > 0) resources_dict = read_obj(resources_ref).dict;
-            if (resources_dict.empty()) extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-            if (resources_dict.empty()) node_id = parse_ref_id_after_key(node.dict, "/Parent");
-        }
-    }
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
     auto out = parse_page_paint_resources(resources_dict, "Pattern");
     cached_page_pattern_maps[page_idx] = out;
     return out;
@@ -3768,25 +3714,8 @@ WinColorSpaceMap WinPdfDocument::get_page_color_space_map(int page_idx) {
         return out;
     }
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-        if (!resources_dict.empty()) {
-            break;
-        }
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
+
 
     if (resources_dict.empty()) {
         return out;
@@ -3826,29 +3755,8 @@ std::shared_ptr<const WinFormXObjectMap> WinPdfDocument::get_page_form_xobject_m
         return out_ptr;
     }
 
-    std::string page_resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && page_resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& page_resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            page_resources_dict = resources_obj.dict;
-        }
-
-        if (page_resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", page_resources_dict);
-        }
-
-        if (!page_resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     const WinFontUnicodeMap page_unicode_map = get_page_font_unicode_map(page_idx);
     const WinFontWidthMap page_width_map = get_page_font_width_map(page_idx);
@@ -4826,11 +4734,12 @@ std::string base_font_name = parse_name_value_after_key(font_obj.dict, "/BaseFon
                 decoded_ptr = cached_decoded_streams[xobj_id];
             } else {
                 std::vector<uint8_t> decoded = decode_stream_data(xobj.stream, xobj_dict, this);
-                if (decoded.empty()) {
-                    decoded = xobj.stream;
+                if (!decoded.empty()) {
+                    decoded_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+                    cached_decoded_streams[xobj_id] = decoded_ptr;
+                } else {
+                    decoded_ptr = std::make_shared<const std::vector<uint8_t>>(xobj.stream);
                 }
-                decoded_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
-                cached_decoded_streams[xobj_id] = decoded_ptr;
             }
 
             if (!decoded_ptr || decoded_ptr->empty()) {
@@ -5061,9 +4970,22 @@ std::string base_font_name = parse_name_value_after_key(font_obj.dict, "/BaseFon
     return out_ptr;
 }
 
-std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject_map(int page_idx, bool decode_images, bool lazy_images) {
+std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject_map(int page_idx,
+                                                                                    bool decode_images,
+                                                                                    bool lazy_images) {
+    return get_page_image_xobject_map(page_idx, decode_images, lazy_images, false);
+}
+
+std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject_map(int page_idx,
+                                                                                    bool decode_images,
+                                                                                    bool lazy_images,
+                                                                                    bool text_extraction) {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
-    auto& page_cache = lazy_images ? cached_page_lazy_image_maps : (decode_images ? cached_page_image_xobject_maps : cached_page_image_metadata_maps);
+    if (decode_images || lazy_images) text_extraction = false;
+    auto& page_cache = text_extraction
+        ? cached_page_text_image_metadata_maps
+        : (lazy_images ? cached_page_lazy_image_maps
+                       : (decode_images ? cached_page_image_xobject_maps : cached_page_image_metadata_maps));
     if (page_cache.count(page_idx)) return page_cache.at(page_idx);
     
     auto out_ptr = std::make_shared<WinImageXObjectMap>();
@@ -5074,29 +4996,8 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
         return out_ptr;
     }
 
-    std::string page_resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && page_resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
+    const std::string& page_resources_dict = get_page_resources_dictionary(page_idx);
 
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            page_resources_dict = resources_obj.dict;
-        }
-
-        if (page_resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", page_resources_dict);
-        }
-
-        if (!page_resources_dict.empty()) {
-            break;
-        }
-
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
 
     auto resolve_resources_dict = [&](const std::string& object_dict, const std::string& inherited_resources) -> std::string {
         std::string resources_dict;
@@ -5201,19 +5102,22 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
         if (extract_array_after_key(dict, "/Decode", array)) parse_number_array(array, mask.decode);
         if (extract_array_after_key(dict, "/Matte", array)) parse_number_array(array, mask.matte);
 
-        std::vector<uint8_t> decoded;
+        std::shared_ptr<const std::vector<uint8_t>> decoded_ptr;
         const auto cached = cached_decoded_streams.find(object_id);
         if (cached != cached_decoded_streams.end()) {
-            decoded = *cached->second;
+            decoded_ptr = cached->second;
             mask.stream_decoded = true;
         } else {
-            decoded = decode_stream_data(object.stream, dict, this);
+            std::vector<uint8_t> decoded = decode_stream_data(object.stream, dict, this);
             mask.stream_decoded = !decoded.empty();
-            if (decoded.empty()) decoded = object.stream;
-            cached_decoded_streams[object_id] =
-                std::make_shared<const std::vector<uint8_t>>(decoded);
+            if (decoded.empty()) {
+                decoded_ptr = std::make_shared<const std::vector<uint8_t>>(object.stream);
+            } else {
+                decoded_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+                cached_decoded_streams[object_id] = decoded_ptr;
+            }
         }
-        mask.stream_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+        mask.stream_ptr = std::move(decoded_ptr);
         cached_image_masks[object_id] = mask;
     };
 
@@ -5366,7 +5270,7 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
                     }
                 }
 
-                if (img.color_space.find("/Indexed") != std::string::npos || img.color_space.find("/I ") != std::string::npos || img.color_space.find("/I]") != std::string::npos) {
+                if (!text_extraction && (img.color_space.find("/Indexed") != std::string::npos || img.color_space.find("/I ") != std::string::npos || img.color_space.find("/I]") != std::string::npos)) {
                     size_t cs_pos = xobj_dict.find("/ColorSpace");
                     if (cs_pos == std::string::npos || xobj_dict.find('[', cs_pos) == std::string::npos) {
                         cs_pos = xobj_dict.find("/ResolvedColorSpace");
@@ -5446,8 +5350,10 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
                 int smask_ref = parse_ref_id_after_key(xobj_dict, "/SMask");
                 if (smask_ref > 0) {
                     img.smask_obj_id = smask_ref;
-                    populate_mask_image(smask_ref, img.soft_mask_image);
-                    img.smask_ptr = img.soft_mask_image.stream_ptr;
+                    if (!text_extraction) {
+                        populate_mask_image(smask_ref, img.soft_mask_image);
+                        img.smask_ptr = img.soft_mask_image.stream_ptr;
+                    }
                 }
                 if (decode_images && img.mask_obj_id > 0) populate_mask_image(img.mask_obj_id, img.mask_image);
 
@@ -5476,27 +5382,90 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
                         if (found != cached_decoded_streams.end()) {
                             target.stream_ptr = found->second;
                             target.stream_decoded = !target.stream_ptr->empty();
+                            target.dct_encoded_after_filters = cached_dct_encoded_streams.count(xobj_id) != 0;
                             return;
                         }
-                        auto decoded = decode_stream_data(*source, xobj_dict, this);
+                        bool terminal_dct = false;
+                        auto decoded = decode_stream_data(*source, xobj_dict, this, true, &terminal_dct);
                         target.stream_decoded = !decoded.empty();
-                        if (decoded.empty()) decoded = *source;
-                        target.stream_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
-                        cached_decoded_streams[xobj_id] = target.stream_ptr;
+                        target.dct_encoded_after_filters = target.stream_decoded && terminal_dct;
+                        if (decoded.empty()) {
+                            target.stream_ptr = source;
+                        } else {
+                            target.stream_ptr =
+                                std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+                            if (terminal_dct) cached_dct_encoded_streams.insert(xobj_id);
+                            cached_decoded_streams[xobj_id] = target.stream_ptr;
+                        }
                     };
                 } else if (cached_decoded_streams.count(xobj_id)) {
                     decoded_ptr = cached_decoded_streams[xobj_id];
                     img.stream_decoded = true;
+                    img.dct_encoded_after_filters = cached_dct_encoded_streams.count(xobj_id) != 0;
                 } else {
-                    std::vector<uint8_t> decoded = decode_stream_data(xobj.stream, xobj_dict, this);
+                    bool terminal_dct = false;
+                    std::vector<uint8_t> decoded = decode_stream_data(
+                        xobj.stream, xobj_dict, this, true, &terminal_dct);
                     img.stream_decoded = !decoded.empty();
                     if (decoded.empty()) {
                         decoded = xobj.stream;
+                    } else {
+                        img.dct_encoded_after_filters = terminal_dct;
+                        decoded_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
+                        cached_decoded_streams[xobj_id] = decoded_ptr;
+                        if (terminal_dct) cached_dct_encoded_streams.insert(xobj_id);
                     }
-                    decoded_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
-                    cached_decoded_streams[xobj_id] = decoded_ptr;
+                    if (!decoded_ptr)
+                        decoded_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(decoded));
                 }
                 img.stream_ptr = decoded_ptr;
+
+                // The same image XObject can be referenced from different page
+                // resource dictionaries. Share its encoded output only when
+                // every input that affects add_image() is identical.
+                std::string encoded_cache_key;
+                auto append_cache_scalar = [&](const auto& value) {
+                    encoded_cache_key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+                };
+                auto append_cache_string = [&](const std::string& value) {
+                    const uint64_t length = static_cast<uint64_t>(value.size());
+                    append_cache_scalar(length);
+                    encoded_cache_key.append(value);
+                };
+                append_cache_scalar(img.obj_id);
+                append_cache_scalar(img.width);
+                append_cache_scalar(img.height);
+                append_cache_scalar(img.bits_per_component);
+                append_cache_scalar(img.smask_in_data);
+                append_cache_scalar(img.image_mask);
+                append_cache_scalar(img.jpeg_passthrough_safe);
+                append_cache_scalar(img.dct_encoded_after_filters);
+                append_cache_scalar(img.smask_obj_id);
+                append_cache_scalar(img.mask_obj_id);
+                append_cache_string(img.color_space);
+                append_cache_string(img.filter);
+                const uint64_t decode_count = static_cast<uint64_t>(img.decode.size());
+                append_cache_scalar(decode_count);
+                for (float value : img.decode) append_cache_scalar(value);
+                const uint64_t mask_color_key_count = static_cast<uint64_t>(img.mask_color_key.size());
+                append_cache_scalar(mask_color_key_count);
+                for (float value : img.mask_color_key) append_cache_scalar(value);
+                const uint64_t palette_size = static_cast<uint64_t>(img.indexed_palette.size());
+                append_cache_scalar(palette_size);
+                if (!img.indexed_palette.empty()) {
+                    encoded_cache_key.append(
+                        reinterpret_cast<const char*>(img.indexed_palette.data()),
+                        img.indexed_palette.size());
+                }
+                const auto encoded_cache = cached_encoded_image_payloads.find(encoded_cache_key);
+                if (encoded_cache != cached_encoded_image_payloads.end()) {
+                    img.encoded_data_cache = encoded_cache->second;
+                } else {
+                    img.encoded_data_cache = std::make_shared<WinImageEncodedData>();
+                    img.encoded_data_cache->budget = image_encoding_cache_budget;
+                    cached_encoded_image_payloads.emplace(
+                        std::move(encoded_cache_key), img.encoded_data_cache);
+                }
                 images[prefix + it.first] = std::move(img);
             } else if (subtype == "Form") {
                 std::string child_resources = resolve_resources_dict(xobj_dict, resources_dict);
@@ -5523,21 +5492,23 @@ std::shared_ptr<const WinImageXObjectMap> WinPdfDocument::get_page_image_xobject
             std::make_shared<const WinImageXObjectMap>(out);
     }
 
-    for (const WinPageAnnotation& annotation : get_page_annotations(page_idx, false)) {
-        for (const WinPageAnnotationAppearance& ap_info : annotation.appearances) {
-            if (ap_info.object_id <= 0 || ap_info.resource_name.empty() ||
-                !ap_info.stream_decoded || ap_info.decoded_stream.empty()) {
-                continue;
-            }
-            const std::string appearance_resources = ap_info.resources_dictionary.empty()
-                ? page_resources_dict : ap_info.resources_dictionary;
-            if (appearance_resources.empty()) continue;
+    if (!text_extraction) {
+        for (const WinPageAnnotation& annotation : get_page_annotations(page_idx, false)) {
+            for (const WinPageAnnotationAppearance& ap_info : annotation.appearances) {
+                if (ap_info.object_id <= 0 || ap_info.resource_name.empty() ||
+                    !ap_info.stream_decoded || ap_info.decoded_stream.empty()) {
+                    continue;
+                }
+                const std::string appearance_resources = ap_info.resources_dictionary.empty()
+                    ? page_resources_dict : ap_info.resources_dictionary;
+                if (appearance_resources.empty()) continue;
 
-            recursion_guard.clear();
-            recursion_guard.insert(ap_info.object_id);
-            WinImageXObjectMap appearance_images = build_images(appearance_resources, recursion_guard);
-            for (auto& image : appearance_images) {
-                out[ap_info.resource_name + "_" + image.first] = std::move(image.second);
+                recursion_guard.clear();
+                recursion_guard.insert(ap_info.object_id);
+                WinImageXObjectMap appearance_images = build_images(appearance_resources, recursion_guard);
+                for (auto& image : appearance_images) {
+                    out[ap_info.resource_name + "_" + image.first] = std::move(image.second);
+                }
             }
         }
     }
@@ -5556,23 +5527,8 @@ WinFontWidthMap WinPdfDocument::get_page_font_width_map(int page_idx) {
 
     WinFontUnicodeMap unicode_map = get_page_font_unicode_map(page_idx);
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-        if (resources_dict.empty()) {
-            extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        }
-        if (!resources_dict.empty()) break;
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
-    }
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
+
     if (resources_dict.empty()) return out;
 
     std::string font_dict;
@@ -6269,6 +6225,10 @@ WinPageGeometry WinPdfDocument::get_page_geometry(int page_idx) {
     geo.cropbox = {0, 0, 595, 842};
     geo.rotate = 0;
     geo.user_unit = 1.0f;
+
+    std::lock_guard<std::recursive_mutex> lock(cache_mutex);
+    const auto cached_geometry = cached_page_geometries.find(page_idx);
+    if (cached_geometry != cached_page_geometries.end()) return cached_geometry->second;
     
     if (page_idx < 0 || page_idx >= static_cast<int>(page_ids.size()) || page_ids.empty()) {
         return geo;
@@ -6430,6 +6390,7 @@ WinPageGeometry WinPdfDocument::get_page_geometry(int page_idx) {
     }
     
     geo.rotate = rotate;
+    cached_page_geometries.emplace(page_idx, geo);
     return geo;
 }
 
@@ -6487,11 +6448,12 @@ std::vector<WinOutputIntent> WinPdfDocument::get_document_output_intents() {
 }
 
 void WinPdfDocument::clear_page_cache() {
-    // DO NOT CLEAR ANY CATCHES! 
-    // object_cache.clear();
-    // Do NOT clear objstm_infos, objstm_lookup, or objstm_index_ready.
-    // They are structural document-level caches. Clearing them forces
-    // O(N^2) zlib decompressions for all Object Streams on every page.
+    std::lock_guard<std::recursive_mutex> lock(cache_mutex);
+    cached_page_resources_dicts.clear();
+    cached_page_geometries.clear();
+    cached_page_font_name_ids.clear();
+    // Keep object and decoded-stream caches: clearing them forces repeated
+    // Object Stream decompression and can make multi-page reads quadratic.
 }
 
 WinPdfObject WinPdfDocument::read_obj(int id) {
@@ -7834,27 +7796,17 @@ void WinPdfDocument::fill_missing_unicode_from_freetype(const WinPdfObject& font
 
 std::map<std::string, int> WinPdfDocument::get_page_font_name_to_id(int page_idx) {
     std::lock_guard<std::recursive_mutex> lock(cache_mutex);
+    const auto cached = cached_page_font_name_ids.find(page_idx);
+    if (cached != cached_page_font_name_ids.end()) return cached->second;
+
     std::map<std::string, int> out;
     if (page_idx < 0 || page_idx >= static_cast<int>(page_ids.size()) || page_ids.empty()) return out;
 
-    std::string resources_dict;
-    int node_id = page_ids[page_idx];
-    std::unordered_set<int> _visited_nodes;
-    while (node_id > 0 && resources_dict.empty()) {
-        if (!_visited_nodes.insert(node_id).second) break;
-        WinPdfObject node = read_obj(node_id);
-
-        int resources_ref = parse_ref_id_after_key(node.dict, "/Resources");
-        if (resources_ref > 0) {
-            WinPdfObject resources_obj = read_obj(resources_ref);
-            resources_dict = resources_obj.dict;
-        }
-        if (resources_dict.empty()) extract_inline_dict_after_key(node.dict, "/Resources", resources_dict);
-        if (!resources_dict.empty()) break;
-        node_id = parse_ref_id_after_key(node.dict, "/Parent");
+    const std::string& resources_dict = get_page_resources_dictionary(page_idx);
+    if (resources_dict.empty()) {
+        cached_page_font_name_ids.emplace(page_idx, out);
+        return out;
     }
-
-    if (resources_dict.empty()) return out;
 
     std::string font_dict;
     int font_ref = parse_ref_id_after_key(resources_dict, "/Font");
@@ -7863,9 +7815,9 @@ std::map<std::string, int> WinPdfDocument::get_page_font_name_to_id(int page_idx
         font_dict = font_obj.dict;
     }
     if (font_dict.empty()) extract_inline_dict_after_key(resources_dict, "/Font", font_dict);
-    if (font_dict.empty()) return out;
-
-    return parse_font_refs_from_dict(font_dict);
+    if (!font_dict.empty()) out = parse_font_refs_from_dict(font_dict);
+    cached_page_font_name_ids.emplace(page_idx, out);
+    return out;
 }
 
 std::shared_ptr<const std::unordered_map<int, WinUnicodeSequence>> WinPdfDocument::get_font_unicode_map_by_id(int font_obj_id) {

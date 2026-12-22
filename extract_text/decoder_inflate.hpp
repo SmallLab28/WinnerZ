@@ -9,6 +9,7 @@ namespace WinExtract {
 class WinInflate {
 public:
     static std::vector<uint8_t> decompress(const std::vector<uint8_t>& src);
+    static bool try_decompress(const std::vector<uint8_t>& src, std::vector<uint8_t>& out);
 };
 
 } // namespace WinExtract

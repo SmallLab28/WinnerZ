@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <array>
+#include <tuple>
 
 #ifdef WINEXTRACT_USE_FREETYPE
 #include <ft2build.h>
@@ -1608,6 +1609,149 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
             const std::vector<FontSlot*>& p_slots = precomputed_slots[page_index];
             const auto& page_precomputed_lines = precomputed_shaped_lines[page_index];
             const auto& page_latex_streams = precomputed_latex_streams[page_index];
+            const size_t num_tasks = tasks.size();
+
+            // Pre-pass cho fit_by_spacing (CHỈ áp dụng trong phạm vi từng trang):
+            // 1. Mở rộng dòng ngắn tới đúng mép phải thật của cột (chặn trước blocker dải cột).
+            // 2. Gom các dòng cùng (font, bold, italic, màu, round(size * 2)).
+            // 3. Lấy dòng có line spacing (safe_w / natural_w) thấp nhất -> giảm ĐỀU
+            //    cỡ chữ cả nhóm theo bảng bậc (spacing càng thấp giảm càng lớn).
+            std::vector<float> fit_effective_w(num_tasks, 0.0f);
+            std::vector<float> fit_group_fs(num_tasks, 0.0f);
+            std::vector<bool> fit_grouped(num_tasks, false);
+
+            if (fit_by_spacing && num_tasks > 0) {
+                std::vector<float> natural_w(num_tasks, 0.0f);
+                std::vector<bool> eligible(num_tasks, false);
+
+                for (size_t i = 0; i < num_tasks; ++i) {
+                    const auto& t = tasks[i];
+                    const float lw = t.layout_width > 0.0f ? t.layout_width : (t.x1 - t.x0);
+                    fit_effective_w[i] = lw;
+                    if (t.multiline || std::abs(t.rotation) >= 0.5f || lw <= 0.0f || t.font_size <= 0.0f) continue;
+                    if (i >= p_slots.size() || !p_slots[i]) continue;
+                    if (i >= page_precomputed_lines.size() || page_precomputed_lines[i].empty()) continue;
+                    if (i < page_latex_streams.size() && !page_latex_streams[i].empty()) continue;
+                    float tw = 0.0f;
+                    for (const auto& ln : page_precomputed_lines[i]) tw += ln.width;
+                    if (tw <= 0.0f) continue;
+                    natural_w[i] = tw;
+                    eligible[i] = true;
+                }
+
+                // Step 1: Mở rộng dòng ngắn tới mép phải thật của cột, khóa cứng trước blocker dải cột
+                for (size_t i = 0; i < num_tasks; ++i) {
+                    if (!eligible[i]) continue;
+                    const auto& t = tasks[i];
+                    const float lw = t.layout_width > 0.0f ? t.layout_width : (t.x1 - t.x0);
+
+                    float col_max_x1 = t.x1;
+                    for (size_t oi = 0; oi < num_tasks; ++oi) {
+                        if (oi == i || !eligible[oi]) continue;
+                        const auto& o = tasks[oi];
+                        const float v_gap = std::max(0.0f, std::max(t.y0 - o.y1, o.y0 - t.y1));
+                        const float max_fs = std::max(t.font_size, o.font_size);
+                        const bool near_vert = v_gap <= 6.0f * max_fs;
+                        const bool same_left = std::abs(o.x0 - t.x0) <= 1.0f * max_fs;
+                        const bool same_size = std::abs(o.font_size - t.font_size) <= 1.0f;
+                        if (near_vert && same_left && same_size && o.x1 > col_max_x1) {
+                            col_max_x1 = o.x1;
+                        }
+                    }
+
+                    float nearest_blocker = 1e9f;
+                    bool has_blocker = false;
+                    for (size_t oi = 0; oi < num_tasks; ++oi) {
+                        if (oi == i) continue;
+                        const auto& o = tasks[oi];
+                        if (o.text.empty()) continue;
+                        const bool same_band = !(o.y1 <= t.y0 - 2.0f * t.font_size || o.y0 >= t.y1 + 2.0f * t.font_size);
+                        if (same_band && o.x0 >= t.x1 - 0.5f && o.x0 < nearest_blocker) {
+                            nearest_blocker = o.x0;
+                            has_blocker = true;
+                        }
+                    }
+
+                    float max_x1 = col_max_x1;
+                    if (has_blocker) {
+                        max_x1 = std::min(max_x1, nearest_blocker - 8.0f);
+                    }
+
+                    constexpr float MIN_GAP_SAFE_W_RATIO = 0.70f;
+                    const float allowed_w = std::max(0.0f, max_x1 - t.x0);
+                    fit_effective_w[i] = std::max(lw * MIN_GAP_SAFE_W_RATIO, allowed_w);
+                }
+
+                // Step 2: Gom nhóm theo style trên trang hiện tại
+                using StyleKey = std::tuple<std::string, bool, int, int, int, int>;
+                std::map<StyleKey, std::vector<size_t>> style_groups;
+                for (size_t i = 0; i < num_tasks; ++i) {
+                    if (!eligible[i]) continue;
+                    const auto& t = tasks[i];
+                    FontSlot* slot = p_slots[i];
+                    const std::string style_font = (slot && !slot->family_name_norm.empty())
+                        ? slot->family_name_norm
+                        : NormalizeFontName(t.font_family);
+                    const int size_half_pt = static_cast<int>(std::lround(t.font_size * 2.0f));
+                    StyleKey key{style_font, t.bold, t.r, t.g, t.b, size_half_pt};
+                    style_groups[key].push_back(i);
+                }
+
+                // =================================================================
+                // THÔNG SỐ DUY NHẤT BẠN CẦN CHỈNH:
+                //   MIN_SPACING     = ngưỡng spacing thấp nhất còn dễ chịu (0.90 ~ 0.94 đẹp nhất)
+                //   MIN_GROUP_RATIO = sàn bảo vệ không cho hạ quá nhỏ (vd 0.70 = tối đa -30%)
+                // =================================================================
+                constexpr float MIN_SPACING     = 0.92f;
+                constexpr float MIN_GROUP_RATIO = 0.70f;
+                constexpr float MIN_ABS_FS      = 6.0f;
+
+                for (const auto& entry : style_groups) {
+                    const auto& members = entry.second;
+                    if (members.empty()) continue;
+
+                    float group_base_fs = tasks[members[0]].font_size;
+                    for (size_t idx : members) {
+                        if (tasks[idx].font_size < group_base_fs) {
+                            group_base_fs = tasks[idx].font_size;
+                        }
+                    }
+
+                    // Dò dòng chặt nhất trong nhóm (bỏ qua box quá ngắn < 6em)
+                    const float min_sample_w = group_base_fs * 6.0f;
+                    float max_effective_fs = 1e9f;
+
+                    for (size_t idx : members) {
+                        if (fit_effective_w[idx] < min_sample_w) continue;
+                        const float t_fs = tasks[idx].font_size;
+                        if (t_fs <= 0.0f || natural_w[idx] <= 0.0f) continue;
+
+                        const float w_per_pt = natural_w[idx] / t_fs;
+                        if (w_per_pt <= 0.0f) continue;
+
+                        const float allowed_eff_fs = fit_effective_w[idx] / w_per_pt;
+                        if (allowed_eff_fs < max_effective_fs) {
+                            max_effective_fs = allowed_eff_fs;
+                        }
+                    }
+
+                    const float floor_fs = std::min(group_base_fs, std::max(MIN_ABS_FS, group_base_fs * MIN_GROUP_RATIO));
+                    float group_fs = group_base_fs;
+
+                    // Nếu dòng chặt nhất có spacing < MIN_SPACING -> hạ group_fs ĐÚNG VỪA ĐỦ để nó >= MIN_SPACING
+                    if (max_effective_fs < 1e8f && max_effective_fs < group_base_fs * MIN_SPACING) {
+                        group_fs = std::floor((max_effective_fs / MIN_SPACING) * 4.0f) * 0.25f;
+                        group_fs = std::clamp(group_fs, floor_fs, group_base_fs);
+                    }
+
+                    // Áp ĐÚNG 1 cỡ chữ group_fs cho toàn bộ dòng cùng style trên trang này
+                    for (size_t idx : members) {
+                        fit_group_fs[idx] = group_fs;
+                        fit_grouped[idx] = true;
+                    }
+                }
+            }
+
             size_t task_idx = 0;
 
             for (const auto& task : tasks) {
@@ -1633,15 +1777,29 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
 
                 float spacing_ratio = 1.0f;
                 float fs_scale = 1.0f;
+                const float target_w = (fit_by_spacing && cur_task_idx < fit_effective_w.size() && fit_effective_w[cur_task_idx] > 0.0f)
+                    ? fit_effective_w[cur_task_idx] : bbox_w;
+
                 if (!task.multiline) {
                     float total_w = 0.0f;
                     for (const auto& ln : lines) total_w += ln.width;
 
-                    if (total_w > bbox_w && total_w > 0.0f) {
+                    if (fit_by_spacing && cur_task_idx < fit_grouped.size() && fit_grouped[cur_task_idx]) {
+                        // Giữ CỨNG group_fs đồng nhất cho mọi dòng trong nhóm trên trang này
+                        fs = fit_group_fs[cur_task_idx];
+                        fs_scale = (task.font_size > 0.0f) ? (fs / task.font_size) : 1.0f;
+
+                        // Nếu 1 dòng vẫn hơi dư sau khi đã hạ đều group_fs -> chỉ nén nhẹ spacing_ratio,
+                        // KHÔNG hạ thêm font_size riêng lẻ để tránh cảnh dòng to dòng nhỏ!
+                        const float scaled_total_w = total_w * fs_scale;
+                        if (scaled_total_w > target_w && scaled_total_w > 0.0f) {
+                            spacing_ratio = target_w / scaled_total_w;
+                        }
+                    } else if (total_w > target_w && total_w > 0.0f) {
                         if (fit_by_spacing) {
-                            spacing_ratio = bbox_w / total_w;
+                            spacing_ratio = target_w / total_w;
                         } else {
-                            fs_scale = bbox_w / total_w;
+                            fs_scale = target_w / total_w;
                             fs = fs * fs_scale;
                         }
                     }
@@ -1734,9 +1892,13 @@ static std::vector<uint8_t> InsertTextToMultiplePagesInternal(WinExtract::WinPdf
                         cur_x_img = text_rotated ? layout_w - line.width : task.x1 - line.width;
                     }
                     
+                    // Sửa dòng bẫy: chỉ override cho task.multiline, và dùng scaled_line_w vs target_w
                     float line_spacing_ratio = spacing_ratio;
-                    if (fit_by_spacing && line.width > bbox_w && line.width > 0.0f) {
-                        line_spacing_ratio = bbox_w / line.width;
+                    if (fit_by_spacing && task.multiline) {
+                        const float scaled_line_w = line.width * fs_scale;
+                        if (scaled_line_w > target_w && scaled_line_w > 0.0f) {
+                            line_spacing_ratio = target_w / scaled_line_w;
+                        }
                     }
 
                     float text_matrix_a = line_spacing_ratio;

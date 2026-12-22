@@ -1027,6 +1027,14 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             return false;
         };
 
+        // Cache the Unicode bidi lookup for the common ASCII text path.
+        static const std::array<int, 128> ascii_bidi = [] {
+            std::array<int, 128> result{};
+            for (size_t i = 0; i < result.size(); ++i)
+                result[i] = ucdn_get_bidi_class(static_cast<uint32_t>(i));
+            return result;
+        }();
+
         auto emit_rune = [&](int rune, float adv, const float in_m[6], bool has_real_glyph,
                              bool preserve_bidi = false, int trace_index = -1) {
             auto dispatch_char = [&](int cp, float char_adv, bool is_primary, bool keep_current_bidi) {
@@ -1037,7 +1045,8 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
                 if (!keep_current_bidi) {
                     int bidi_class = UCDN_BIDI_CLASS_ON;
                     if (cp > 0 && cp <= 0x10FFFF) {
-                        bidi_class = ucdn_get_bidi_class(static_cast<uint32_t>(cp));
+                        bidi_class = cp < 128 ? ascii_bidi[static_cast<size_t>(cp)]
+                                              : ucdn_get_bidi_class(static_cast<uint32_t>(cp));
                     }
                     active_bidi = guess_bidi_level(bidi_class, active_bidi);
                 }
@@ -1057,8 +1066,19 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
         };
 
         const float h_scale = st.h_scale / 100.0f;
+        // Resolve the Type 3 font once per text string, rather than hashing
+        // its resource name for every glyph in ordinary fonts.
+        const std::unordered_map<int, WinType3CharProc>* active_type3_procs = nullptr;
+        if (type3_charproc_map) {
+            const auto font_it = type3_charproc_map->find(st.font_resource);
+            if (font_it != type3_charproc_map->end()) active_type3_procs = &font_it->second;
+        }
+        ActualTextState* at = active_actualtext();
+        // Scene/trace and Type 3 execution retain the original deferred order.
+        const bool stream_glyphs = !extractor.collect_scene && !extractor.collect_text_trace
+            && !active_type3_procs && (at == nullptr || at->text.empty());
         std::vector<TextGlyphItem> glyphs;
-        glyphs.reserve(bytes.size());
+        if (!stream_glyphs) glyphs.reserve(bytes.size());
 
         size_t bi = 0;
         while (bi < bytes.size()) {
@@ -1410,57 +1430,62 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             // Type 3 fonts define each glyph as a small PDF graphics program.
             // Execute that CharProc with FontMatrix composed into this glyph's
             // text rendering matrix so the resulting paths land in page space.
-            if (!glyph_clipped && text_render_mode != 3 && text_render_mode != 7 &&
-                type3_charproc_map) {
-                const auto font_it = type3_charproc_map->find(st.font_resource);
-                if (font_it != type3_charproc_map->end()) {
-                    const auto proc_it = font_it->second.find(code);
-                    if (proc_it != font_it->second.end() && proc_it->second.decoded &&
-                        !proc_it->second.decoded_program.empty()) {
-                        float glyph_ctm[6];
-                        matrix_multiply(proc_it->second.font_matrix.data(), m, glyph_ctm);
-                        const int glyph_source_obj_id = proc_it->second.charproc_object_id > 0
-                            ? proc_it->second.charproc_object_id : current_source_content_obj_id;
-                        const int previous_active_trace_index = extractor.active_text_trace_index();
-                        extractor.set_active_text_trace_index(glyph_trace_index);
-                        WinPdfInterpreter::run(proc_it->second.decoded_program,
-                                               extractor,
-                                               font_unicode_map,
-                                               font_width_map,
-                                               font_code_bytes_map,
-                                               font_codespace_map,
-                                               font_matrix_map,
-                                               font_vertical_metrics_map,
-                                               font_w2_map,
-                                               color_space_map,
-                                               form_xobject_map,
-                                               image_xobject_map,
-                                               glyph_ctm,
-                                               recursion_depth + 1,
-                                               page_mediabox,
-                                               clip_has_box ? &current_clip_box : nullptr,
-                                               &current_fill_color,
-                                               &current_stroke_color,
-                                               &current_fill_space,
-                                               &current_stroke_space,
-                                               &text_render_mode,
-                                               &current_line_width,
-                                               ext_gstate_map,
-                                               &current_scene_state,
-                                               &current_clip_paths,
-                                               glyph_source_obj_id,
-                                               shading_map,
-                                               pattern_map,
-                                               type3_charproc_map,
-                                               image_xobject_prefix);
-                        extractor.set_active_text_trace_index(previous_active_trace_index);
-                    }
+            if (!glyph_clipped && text_render_mode != 3 && text_render_mode != 7
+                && active_type3_procs) {
+                const auto proc_it = active_type3_procs->find(code);
+                if (proc_it != active_type3_procs->end() && proc_it->second.decoded &&
+                    !proc_it->second.decoded_program.empty()) {
+                    float glyph_ctm[6];
+                    matrix_multiply(proc_it->second.font_matrix.data(), m, glyph_ctm);
+                    const int glyph_source_obj_id = proc_it->second.charproc_object_id > 0
+                        ? proc_it->second.charproc_object_id : current_source_content_obj_id;
+                    const int previous_active_trace_index = extractor.active_text_trace_index();
+                    extractor.set_active_text_trace_index(glyph_trace_index);
+                    WinPdfInterpreter::run(proc_it->second.decoded_program,
+                                           extractor,
+                                           font_unicode_map,
+                                           font_width_map,
+                                           font_code_bytes_map,
+                                           font_codespace_map,
+                                           font_matrix_map,
+                                           font_vertical_metrics_map,
+                                           font_w2_map,
+                                           color_space_map,
+                                           form_xobject_map,
+                                           image_xobject_map,
+                                           glyph_ctm,
+                                           recursion_depth + 1,
+                                           page_mediabox,
+                                           clip_has_box ? &current_clip_box : nullptr,
+                                           &current_fill_color,
+                                           &current_stroke_color,
+                                           &current_fill_space,
+                                           &current_stroke_space,
+                                           &text_render_mode,
+                                           &current_line_width,
+                                           ext_gstate_map,
+                                           &current_scene_state,
+                                           &current_clip_paths,
+                                           glyph_source_obj_id,
+                                           shading_map,
+                                           pattern_map,
+                                           type3_charproc_map,
+                                           image_xobject_prefix);
+                    extractor.set_active_text_trace_index(previous_active_trace_index);
                 }
             }
-            glyphs.push_back(std::move(item));
+            if (stream_glyphs) {
+                if (!item.clipped && item.primary != 0) {
+                    emit_rune(item.primary, item.adv, item.m, true, item.cid_fallback, item.trace_index);
+                    for (size_t si = 1; si < item.unicode_seq.size(); ++si)
+                        emit_rune(item.unicode_seq[si], 0.0f, item.m, false, false, item.trace_index);
+                }
+            } else {
+                glyphs.push_back(std::move(item));
+            }
         }
 
-        ActualTextState* at = active_actualtext();
+        if (stream_glyphs) return;
         
         if (at == nullptr || at->text.empty()) {
             for (const auto& item : glyphs) {
@@ -1600,7 +1625,31 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             continue;
         }
 
-        if (op == "BX" || op == "EX" || op == "d0") {
+        if (op == "Tj") {
+            if (in_text_object && !operands.empty() && operands.back().type == PdfToken::Type::String) {
+                emit_text(operands.back().bytes);
+            }
+        } else if (op == "TJ") {
+            if (in_text_object && !operands.empty() && operands.back().type == PdfToken::Type::Array) {
+                for (const PdfToken& item : operands.back().items) {
+                    if (item.type == PdfToken::Type::String) {
+                        emit_text(item.bytes);
+                    } else if (item.type == PdfToken::Type::Number) {
+                        if (extractor.collect_text_trace)
+                            pending_tj_adjustments.push_back(static_cast<float>(item.number));
+                        float tadj = static_cast<float>(-item.number * st.font_size * 0.001);
+                        if (st.wmode == 0) {
+                            const float tx = tadj * (st.h_scale / 100.0f);
+                            st.tm[4] += tx * st.tm[0];
+                            st.tm[5] += tx * st.tm[1];
+                        } else {
+                            st.tm[4] += tadj * st.tm[2];
+                            st.tm[5] += tadj * st.tm[3];
+                        }
+                    }
+                }
+            }
+        } else if (op == "BX" || op == "EX" || op == "d0") {
             // Compatibility delimiters and the Type 3 width-only metric op do
             // not produce visible scene objects.
         } else if (op == "d1") {
@@ -2569,30 +2618,6 @@ void WinPdfInterpreter::run(const std::vector<uint8_t>& stream,
             }
         } else if (op == "T*") {
             move_text_position(st, 0.0f, -st.leading);
-        } else if (op == "Tj") {
-    if (in_text_object && !operands.empty() && operands.back().type == PdfToken::Type::String) { 
-        emit_text(operands.back().bytes);   
-    }
-} else if (op == "TJ") {
-    if (in_text_object && !operands.empty() && operands.back().type == PdfToken::Type::Array) {
-        for (const PdfToken& item : operands.back().items) {
-            if (item.type == PdfToken::Type::String) {
-                emit_text(item.bytes);
-            } else if (item.type == PdfToken::Type::Number) {
-                if (extractor.collect_text_trace)
-                    pending_tj_adjustments.push_back(static_cast<float>(item.number));
-                float tadj = static_cast<float>(-item.number * st.font_size * 0.001);
-                if (st.wmode == 0) {
-                    const float tx = tadj * (st.h_scale / 100.0f);
-                    st.tm[4] += tx * st.tm[0];
-                    st.tm[5] += tx * st.tm[1];
-                } else {
-                    st.tm[4] += tadj * st.tm[2];
-                    st.tm[5] += tadj * st.tm[3];
-                }
-            }
-        }
-    }
         } else if (op == "'") {
             move_text_position(st, 0.0f, -st.leading);
             if (in_text_object && !operands.empty() && operands.back().type == PdfToken::Type::String) {

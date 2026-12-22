@@ -1,6 +1,7 @@
 #include "decoder_inflate.hpp"
 #include <vector>
 #include <algorithm>
+#include <utility>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -63,22 +64,32 @@ static std::vector<uint8_t> try_puff(const std::vector<uint8_t>& src, size_t off
 
 } // namespace
 
-std::vector<uint8_t> WinInflate::decompress(const std::vector<uint8_t>& src) {
+bool WinInflate::try_decompress(const std::vector<uint8_t>& src, std::vector<uint8_t>& out) {
+    out.clear();
     if (src.empty()) {
-        return {};
+        return false;
     }
 
     if (has_zlib_header(src)) {
         std::vector<uint8_t> z = try_puff(src, 2);
         if (!z.empty()) {
-            return z;
+            out = std::move(z);
+            return true;
         }
     }
 
     std::vector<uint8_t> raw = try_puff(src, 0);
     if (!raw.empty()) {
-        return raw;
+        out = std::move(raw);
+        return true;
     }
+
+    return false;
+}
+
+std::vector<uint8_t> WinInflate::decompress(const std::vector<uint8_t>& src) {
+    std::vector<uint8_t> out;
+    if (try_decompress(src, out)) return out;
 
     // Fallback: giữ nguyên stream thô nếu không giải nén được.
     return src;

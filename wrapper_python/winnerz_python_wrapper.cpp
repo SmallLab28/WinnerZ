@@ -353,6 +353,8 @@ struct SpanCompat {
     bool split_leading_spaces = false; // need to delete?
     int wmode = 0;
     WinExtract::Rect bbox{0, 0, 0, 0};
+    std::string text;
+    const WinExtract::WinChar* first_char = nullptr;
     std::vector<const WinExtract::WinChar*> chars;
 };
 
@@ -361,23 +363,12 @@ static WinExtract::Rect CharBBox(const WinExtract::WinChar& ch) {
     return {b[0], b[1], b[2], b[3]};
 }
 
-static void MergeRect(WinExtract::Rect& dst, const WinExtract::Rect& src, bool& has_value) {
-    if (!has_value) {
-        dst = src;
-        has_value = true;
-        return;
-    }
-
-    dst.x0 = std::min(dst.x0, src.x0);
-    dst.y0 = std::min(dst.y0, src.y0);
-    dst.x1 = std::max(dst.x1, src.x1);
-    dst.y1 = std::max(dst.y1, src.y1);
-}
-
 // Hàm Xóa Văn Bản Trùng Lặp (Loại bỏ Hidden/OCR text đè lên visible text)
-static std::vector<SpanCompat> BuildLineSpans(const WinExtract::WinLine& line) {
+static std::vector<SpanCompat> BuildLineSpans(const WinExtract::WinLine& line, bool include_chars) {
     std::vector<SpanCompat> spans;
-    spans.reserve(line.chars.size());
+    // Most lines contain only a few style runs. Reserving one entry per glyph
+    // used to allocate far more memory than the resulting span list needs.
+    spans.reserve(std::min(line.chars.size(), size_t{4}));
 
     for (const auto& ch : line.chars) {
         // Chỉ tách Span khi Style, hướng chữ, hoặc cờ synthetic thay đổi
@@ -411,10 +402,17 @@ static std::vector<SpanCompat> BuildLineSpans(const WinExtract::WinLine& line) {
         }
 
         SpanCompat& span = spans.back();
-        span.chars.push_back(&ch);
+        const bool first_char = span.first_char == nullptr;
+        if (first_char) {
+            span.first_char = &ch;
+        }
+        AppendUtf8Codepoint(span.text, ch.c);
+        if (include_chars) {
+            span.chars.push_back(&ch);
+        }
 
         const WinExtract::Rect cb = CharBBox(ch);
-        if (span.chars.size() == 1) {
+        if (first_char) {
             span.bbox = cb;
         } else {
             span.bbox.x0 = std::min(span.bbox.x0, cb.x0);
@@ -442,17 +440,6 @@ static int SpanFlags(const SpanCompat& span) {
         flags |= 16;
     }
     return flags;
-}
-
-static std::string SpanText(const SpanCompat& span) {
-    std::string text;
-    text.reserve(span.chars.size() * 2);
-    for (const auto* ch : span.chars) {
-        if (ch != nullptr) {
-            AppendUtf8Codepoint(text, ch->c);
-        }
-    }
-    return text;
 }
 
 class PyWinDocument {
@@ -1181,18 +1168,18 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
             std::array<float, 2> t_orig = wz_transform_point(0, 0, ctm);
             line_dict["dir"] = {t_dir[0] - t_orig[0], t_dir[1] - t_orig[1]};
 
-            const auto spans = BuildLineSpans(line);
+            const auto spans = BuildLineSpans(line, include_chars);
             json spans_list = json::array();
             for (const auto& span : spans) {
                 json span_dict;
-                span_dict["text"] = SpanText(span);
+                span_dict["text"] = span.text;
 
                 const auto span_bbox = wz_transform_rect({span.bbox.x0, span.bbox.y0, span.bbox.x1, span.bbox.y1}, ctm);
                 span_dict["bbox"] = {span_bbox[0], span_bbox[1], span_bbox[2], span_bbox[3]};
 
                 std::array<float, 2> origin;
-                if (!span.chars.empty()) {
-                    origin = wz_transform_point(span.chars.front()->origin.x, span.chars.front()->origin.y, ctm);
+                if (span.first_char != nullptr) {
+                    origin = wz_transform_point(span.first_char->origin.x, span.first_char->origin.y, ctm);
                 } else {
                     origin = wz_transform_point(span.bbox.x0, span.bbox.y0, ctm);
                 }
@@ -1206,6 +1193,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
                 
                 int flags = SpanFlags(span);
                 span_dict["flags"] = flags;
+                span_dict["bidi"] = (span.first_char != nullptr) ? span.first_char->bidi : 0;
 
                 if (include_chars) {
                     json chars_list = json::array();
@@ -1341,14 +1329,13 @@ static py::object DictToRawPyDict(const ExtractedPage& extracted, int page_index
             PyDict_SetItemString(line_dict, "dir", dir_tuple);
             Py_DECREF(dir_tuple);
 
-            const auto spans = BuildLineSpans(line);
+            const auto spans = BuildLineSpans(line, include_chars);
             PyObject* spans_list = PyList_New(spans.size());
             for (size_t s_idx = 0; s_idx < spans.size(); ++s_idx) {
                 const auto& span = spans[s_idx];
                 PyObject* span_dict = PyDict_New();
                 
-                std::string span_text = SpanText(span);
-                PyObject* text_val = PyUnicode_FromStringAndSize(span_text.data(), span_text.size());
+                PyObject* text_val = PyUnicode_FromStringAndSize(span.text.data(), span.text.size());
                 PyDict_SetItemString(span_dict, "text", text_val);
                 Py_DECREF(text_val);
 
@@ -1362,8 +1349,8 @@ static py::object DictToRawPyDict(const ExtractedPage& extracted, int page_index
                 Py_DECREF(s_bbox_tuple);
 
                 std::array<float, 2> origin;
-                if (!span.chars.empty()) {
-                    origin = wz_transform_point(span.chars.front()->origin.x, span.chars.front()->origin.y, ctm);
+                if (span.first_char != nullptr) {
+                    origin = wz_transform_point(span.first_char->origin.x, span.first_char->origin.y, ctm);
                 } else {
                     origin = wz_transform_point(span.bbox.x0, span.bbox.y0, ctm);
                 }
@@ -1397,6 +1384,11 @@ static py::object DictToRawPyDict(const ExtractedPage& extracted, int page_index
                 PyObject* flags_val = PyLong_FromLong(flags);
                 PyDict_SetItemString(span_dict, "flags", flags_val);
                 Py_DECREF(flags_val);
+
+                int span_bidi = (span.first_char != nullptr) ? span.first_char->bidi : 0;
+                PyObject* span_bidi_val = PyLong_FromLong(span_bidi);
+                PyDict_SetItemString(span_dict, "bidi", span_bidi_val);
+                Py_DECREF(span_bidi_val);
 
                 if (include_chars) {
                     size_t num_chars = 0;
@@ -1525,13 +1517,9 @@ static py::object BlocksToRawPyList(const ExtractedPage& extracted, bool sort_ou
 
         std::string block_text;
         for (const auto* line : lines) {
-            const auto spans = BuildLineSpans(*line);
+            const auto spans = BuildLineSpans(*line, false);
             for (const auto& span : spans) {
-                for (const auto* ch : span.chars) {
-                    if (ch != nullptr) {
-                        AppendUtf8Codepoint(block_text, ch->c);
-                    }
-                }
+                block_text += span.text;
             }
             block_text += "\n";
         }

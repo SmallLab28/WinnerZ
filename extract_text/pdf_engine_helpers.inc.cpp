@@ -1488,17 +1488,33 @@ static std::vector<uint8_t> apply_predictor(const std::vector<uint8_t>& src, con
     return src;
 }
 
-static std::vector<uint8_t> decode_stream_data(const std::vector<uint8_t>& src, const std::string& dict, WinPdfDocument* resolver = nullptr) {
+static std::vector<uint8_t> decode_stream_data(const std::vector<uint8_t>& src,
+                                               const std::string& dict,
+                                               WinPdfDocument* resolver = nullptr,
+                                               bool allow_terminal_dct = false,
+                                               bool* terminal_dct = nullptr) {
+    if (terminal_dct) *terminal_dct = false;
     std::vector<PdfFilterSpec> specs = parse_filter_specs(dict, resolver);
     if (specs.empty()) {
         return src;
     }
 
     std::vector<uint8_t> data = src;
-    for (const PdfFilterSpec& spec : specs) {
+    for (size_t spec_index = 0; spec_index < specs.size(); ++spec_index) {
+        const PdfFilterSpec& spec = specs[spec_index];
         const std::string& f = spec.name;
+        if (f == "DCTDecode") {
+            // DCT is decoded by the image decoder, not by the generic stream
+            // filter code. Preserve a valid final JPEG layer after applying
+            // any preceding filters (for example FlateDecode -> DCTDecode).
+            if (!allow_terminal_dct || spec_index + 1 != specs.size() || data.empty()) return {};
+            if (terminal_dct) *terminal_dct = true;
+            return data;
+        }
         if (f == "FlateDecode") {
-            data = WinInflate::decompress(data);
+            std::vector<uint8_t> inflated;
+            if (!WinInflate::try_decompress(data, inflated)) return {};
+            data = std::move(inflated);
         } else if (f == "ASCIIHexDecode") {
             data = decode_ascii_hex_stream(data);
         } else if (f == "ASCII85Decode") {

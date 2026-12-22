@@ -1,5 +1,6 @@
 #include "micro_ocr.hpp"
 #include "micro_ocr_templates.hpp"
+#include <array>
 #include <cmath>
 #include <algorithm>
 #include <iostream>
@@ -27,8 +28,15 @@ inline int POPCOUNT64(uint64_t val) {
 
 namespace WinExtract {
 
-// Thread-local Bitmap Hash Cache
-static thread_local std::unordered_map<uint64_t, std::vector<int>> t_ocr_hash_cache;
+// Thread-local OCR result cache. Hash matches are verified against the full
+// bitmap and contour count so a collision can never change the recognized text.
+struct OcrBitmapCacheEntry {
+    std::array<uint64_t, 16> bitmap{};
+    int contours = 0;
+    std::vector<int> codepoints;
+};
+static thread_local std::unordered_map<uint64_t, OcrBitmapCacheEntry> t_ocr_hash_cache;
+static constexpr size_t kOcrBitmapCacheMaxEntries = 2048;
 
 inline uint64_t fnv1a_hash_ocr(const uint64_t blocks[16], int contours) {
     uint64_t hash = 14695981039346656037ULL;
@@ -96,34 +104,8 @@ static std::vector<int> utf8_to_codepoints(const char* str) {
     return result;
 }
 
-// LSH by Pixel Density
-struct SortedTemplate {
-    int index;
-    int pixel_count;
-};
-static std::vector<SortedTemplate> g_sorted_templates;
-static bool g_templates_initialized = false;
-
-static void init_sorted_templates() {
-    if (g_templates_initialized) return;
-    g_sorted_templates.reserve(NUM_MICRO_OCR_TEMPLATES);
-    for (int i = 0; i < NUM_MICRO_OCR_TEMPLATES; ++i) {
-        int count = POPCOUNT64(MICRO_OCR_TEMPLATES[i].pixels[0]) + 
-                    POPCOUNT64(MICRO_OCR_TEMPLATES[i].pixels[1]) + 
-                    POPCOUNT64(MICRO_OCR_TEMPLATES[i].pixels[2]) + 
-                    POPCOUNT64(MICRO_OCR_TEMPLATES[i].pixels[3]);
-        g_sorted_templates.push_back({i, count});
-    }
-    std::sort(g_sorted_templates.begin(), g_sorted_templates.end(), [](const SortedTemplate& a, const SortedTemplate& b) {
-        return a.pixel_count < b.pixel_count;
-    });
-    g_templates_initialized = true;
-}
-
 std::vector<int> run_micro_ocr_on_glyph(FT_Face face, int glyph_id) {
     if (!face) return {};
-    
-    init_sorted_templates();
     
     // Set a fixed pixel size so the rendered bitmap is comparable to our 16x16 templates
     FT_Set_Pixel_Sizes(face, 0, 16);
@@ -172,7 +154,11 @@ std::vector<int> run_micro_ocr_on_glyph(FT_Face face, int glyph_id) {
     uint64_t hash = fnv1a_hash_ocr(rendered_blocks, target_contours);
     auto cache_it = t_ocr_hash_cache.find(hash);
     if (cache_it != t_ocr_hash_cache.end()) {
-        return cache_it->second;
+        const OcrBitmapCacheEntry& entry = cache_it->second;
+        if (entry.contours == target_contours &&
+            std::equal(entry.bitmap.begin(), entry.bitmap.end(), rendered_blocks)) {
+            return entry.codepoints;
+        }
     }
 
     // Compare with templates
@@ -217,11 +203,22 @@ std::vector<int> run_micro_ocr_on_glyph(FT_Face face, int glyph_id) {
     
     // Threshold for IoU is generally lower than pixel similarity
     // A good match is usually > 0.4 or 0.5 IoU
-    if (best_score > 0.30f && !best_char_utf8.empty()) {
-        return utf8_to_codepoints(best_char_utf8.c_str());
+    std::vector<int> result;
+    if (best_score > 0.30f && !best_char_utf8.empty())
+        result = utf8_to_codepoints(best_char_utf8.c_str());
+
+    // Bound memory per worker thread. Do not replace a different bitmap that
+    // happens to share its 64-bit hash; that collision simply stays uncached.
+    if (t_ocr_hash_cache.size() < kOcrBitmapCacheMaxEntries &&
+        cache_it == t_ocr_hash_cache.end()) {
+        OcrBitmapCacheEntry entry;
+        std::copy_n(rendered_blocks, entry.bitmap.size(), entry.bitmap.begin());
+        entry.contours = target_contours;
+        entry.codepoints = result; // Empty results are cached too.
+        t_ocr_hash_cache.emplace(hash, std::move(entry));
     }
-    
-    return {};
+
+    return result;
 }
 #endif
 

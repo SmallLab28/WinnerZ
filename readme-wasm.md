@@ -143,7 +143,7 @@ const sorted_ = doc[0].get_text('text', true); // sort=true
 | Mode | Return Type | Description |
 | --- | --- | --- |
 | `'text'` | `string` | Plain text, lines separated by `\n` |
-| `'dict'` | `WasmPageDict` object | Blocks → lines → spans with bbox, font, color |
+| `'dict'` | `WasmPageDict` object | Blocks → lines → spans with bbox, font, color, flags, and `bidi` |
 | `'rawdict'` | `WasmPageDict` object | Same as `dict` but spans include `chars[]` per character |
 | `'json'` | `string` | Raw JSON string of `WasmPageDict` |
 | `'rawjson'` | `string` | Raw JSON string including `chars[]` |
@@ -262,6 +262,8 @@ Scene items also preserve raw color-space components, marked-content tags/MCIDs,
 `getPageScene()` also returns `scene_operator_diagnostics`, `unhandled_operators`, `has_unhandled_operators`, `incomplete_features`, and `has_incomplete_scene`. The incomplete-scene fields flag known source-only operations (shading, patterns, text-render-mode clipping) and annotation appearances that could not be interpreted or were only partially interpreted, as well as malformed/unresolved content, separately from unknown operator names.
 
 This is structured source data, not a full compositing renderer. Inline image and shading bytes are preserved, and pattern streams/definitions are exposed. Annotation items retain their appearance source data; execution requires a decoded selected `/AP` stream; `/N`, `/R`, and `/D` are selectable, and missing `/R` or `/D` falls back to `/N`; execution requires a usable `/BBox` and annotation `/Rect`. Unsupported operations or unresolved nested resources are reported through scene diagnostics. Soft-mask/blend/overprint and transparency-group state, plus ICC/output-intent data, are surfaced for a downstream renderer; WinnerZ does not yet fully composite these into final paint primitives. Pattern cells and text-render-mode clipping outlines remain outside the scene renderer. Type 3 CharProcs that depend on font-local `/Resources` mappings or unsupported operators are not guaranteed to render, so this API does not promise pixel-exact reconstruction of every PDF.
+
+`page.get_page_scene_rendered(scale = 1.0, clip = null, appearanceMode = 'normal')` (also `doc.get_page_scene_rendered(pageIndex, scale, clip, appearanceMode)`) returns `{ scene, raster, render_scope, renderer, hide_text_requested, text_hide_scope, background_rgb }`: the source `scene` metadata for the requested annotation appearance paired with a single page-wide RGBA graphics composite rendered on a white background with page text objects hidden (when supported by the build's PDFium preview backend).
 
 ### Geometric Page Layout
 
@@ -418,9 +420,9 @@ const newPdf = doc.insert_text_json({
 
 ```
 
-### Step 2b — Insert text with letter-spacing compression (Fit Spacing)
+### Step 2b — Insert text with style-harmonized fit spacing
 
-When text is too wide for the bounding box, this mode compresses letter spacing instead of shrinking the font size or wrapping text. This is highly effective for translated documents where single-line layouts must be strictly preserved.
+This mode preserves single-line layouts without wrapping or overflowing past right-side blockers. On each page, single-line tasks are grouped by style (`family_name_norm`, bold, color, size rounded to `0.5 pt`) so Regular and Italic share a group. If the tightest line (excluding short boxes `< 6 em`) would require a horizontal spacing ratio below `0.92`, the group's font size is lowered uniformly in `0.25 pt` steps (floored at `max(6 pt, 70% of base size)`). Any line still exceeding its safe width has its horizontal spacing compressed just enough to fit.
 
 ```python
 # Python

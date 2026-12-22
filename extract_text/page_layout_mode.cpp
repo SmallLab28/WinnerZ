@@ -303,6 +303,7 @@ Json BuildPageDict(const WinExtractedPage& extracted, int page_index, bool sort_
                     {"text", ""}, {"font", first.font_name}, {"size", first.size},
                     {"ascender", first.ascender}, {"descender", first.descender},
                     {"color", first.color}, {"flags", CharacterFlags(first)},
+                    {"bidi", first.bidi},
                     {"chars", Json::array()}
                 };
                 std::array<double, 4> span_bounds = {std::numeric_limits<double>::infinity(),

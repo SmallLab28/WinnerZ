@@ -320,7 +320,8 @@ WinExtractedPage WinPdfDocument::get_page_text_data(int page_idx, bool encode_im
     const WinPagePaintResourceMap pattern_map = get_page_pattern_map(page_idx);
     const WinType3CharProcMap type3_charproc_map = get_page_type3_charprocs_map(page_idx);
     const auto form_xobject_map = get_page_form_xobject_map(page_idx);
-    const auto image_xobject_map = get_page_image_xobject_map(page_idx, encode_image_data, encode_image_data);
+    const auto image_xobject_map = get_page_image_xobject_map(
+        page_idx, encode_image_data, encode_image_data, !encode_image_data);
     const WinPageGeometry geo = get_page_geometry(page_idx);
 
     WinTextExtractor dev;

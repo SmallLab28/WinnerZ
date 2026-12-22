@@ -1,4 +1,4 @@
-﻿#include <algorithm>
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstdint>
@@ -678,6 +678,7 @@ static json ExtractedPageToJson(const ExtractedPage& extracted, int page_index, 
                 
                 int flags = SpanFlags(span);
                 span_dict["flags"] = flags;
+                span_dict["bidi"] = (!span.chars.empty() && span.chars.front() != nullptr) ? span.chars.front()->bidi : 0;
 
                 if (include_chars) {
                     json chars_list = json::array();
@@ -849,6 +850,11 @@ static py::object DictToRawPyDict(const ExtractedPage& extracted, int page_index
                 PyObject* flags_val = PyLong_FromLong(flags);
                 PyDict_SetItemString(span_dict, "flags", flags_val);
                 Py_DECREF(flags_val);
+
+                int span_bidi = (!span.chars.empty() && span.chars.front() != nullptr) ? span.chars.front()->bidi : 0;
+                PyObject* span_bidi_val = PyLong_FromLong(span_bidi);
+                PyDict_SetItemString(span_dict, "bidi", span_bidi_val);
+                Py_DECREF(span_bidi_val);
 
                 if (include_chars) {
                     size_t num_chars = 0;
